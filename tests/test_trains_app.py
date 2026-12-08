@@ -147,10 +147,14 @@ def test_fetch_pdf_uses_issue_page_for_name_and_metadata(monkeypatch, tmp_path):
     assert os.path.normcase(result) == os.path.normcase(
         str(destination / "2024" / "MRR-01-January-2024.pdf")
     )
-    metadata = trains_app.pypdf.PdfReader(result).metadata
+    reader = trains_app.pypdf.PdfReader(result)
+    metadata = reader.metadata
     assert metadata.get("/Title") == "Model Railroader - January, 2024"
     assert metadata.get("/Author") == "Model Railroader"
     assert metadata.get("/Subject") == "January 2024"
+    assert reader.xmp_metadata.dc_description["x-default"] == "January 2024"
+    assert reader.xmp_metadata.pdf_keywords == "January, 2024"
+    assert reader.xmp_metadata.dc_subject == ["January", "2024"]
 
 
 def test_issue_already_on_disk_finds_legacy_root_level_issue_file(tmp_path):
@@ -190,9 +194,57 @@ def test_undated_special_issue_uses_stable_name_and_is_detected_on_disk(tmp_path
 
     assert ok is True
     assert os.path.basename(result) == "railroad-technology.pdf"
+    reader = trains_app.pypdf.PdfReader(result)
+    assert reader.metadata.title == "Railroad Technology"
+    assert reader.metadata.author == "Model Railroader"
+    assert reader.metadata.get("/CreationDate") is None
+    assert reader.xmp_metadata.dc_title["x-default"] == "Railroad Technology"
     assert trains_app.issue_already_on_disk(
         issue_url, str(destination), "MRR", flat=True
     ) is True
+
+
+def test_metadata_stamp_repairs_partial_tags_and_preserves_other_xmp(tmp_path):
+    import trains_app
+    from pypdf import PdfReader, PdfWriter
+
+    path = tmp_path / "MRR-01-January-2024.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.add_metadata({"/Title": "Model Railroader - January, 2024", "/Author": "Model Railroader"})
+    writer.xmp_metadata = b"""
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:publisher><rdf:Bag><rdf:li>Kalmbach</rdf:li></rdf:Bag></dc:publisher>
+          </rdf:Description>
+        </rdf:RDF>
+    """
+    writer.write(path)
+
+    assert trains_app._stamp_pdf_metadata(str(path), "January", "2024")
+    reader = PdfReader(path)
+    assert reader.metadata.subject == "January 2024"
+    assert reader.xmp_metadata.dc_description["x-default"] == "January 2024"
+    assert reader.xmp_metadata.dc_publisher == ["Kalmbach"]
+    assert not trains_app._stamp_pdf_metadata(str(path), "January", "2024")
+
+
+def test_organize_stamps_undated_special_in_place(tmp_path):
+    import trains_app
+    from pypdf import PdfReader
+
+    publication = tmp_path / "MRR"
+    specials = publication / "Special Issues"
+    specials.mkdir(parents=True)
+    issue = specials / "railroad-technology.pdf"
+    issue.write_bytes(_make_valid_pdf_bytes())
+
+    summary = trains_app.organize_pdfs(str(tmp_path), str(tmp_path))
+
+    assert summary.metadata_stamped == 1
+    assert summary.unrecognized == 0
+    assert PdfReader(issue).metadata.title == "Railroad Technology"
+    assert PdfReader(issue).metadata.author == "Model Railroader"
 
 
 def test_organize_pdfs_rejects_corrupt_input_without_moving(tmp_path):
@@ -1243,7 +1295,10 @@ def test_download_worker_skips_issue_in_legacy_folder_without_progress(
     issue_url = "https://www.trains.com/mrr/magazine/january-2024/"
     destination = tmp_path / "MRR"
     destination.mkdir()
-    (destination / "MRR-01-January-2024.pdf").write_bytes(b"existing issue")
+    existing = destination / "MRR-01-January-2024.pdf"
+    writer = trains_app.pypdf.PdfWriter(clone_from=io.BytesIO(_make_valid_pdf_bytes()))
+    writer.add_metadata({"/Title": "My January 2024 issue"})
+    writer.write(existing)
     fetched = []
 
     class Driver:
@@ -1292,3 +1347,6 @@ def test_download_worker_skips_issue_in_legacy_folder_without_progress(
 
     assert worker.outcome == trains_app.OUTCOME_SUCCESS
     assert fetched == []
+    metadata = trains_app.pypdf.PdfReader(existing).metadata
+    assert metadata.subject == "January 2024"
+    assert metadata.title == "My January 2024 issue"

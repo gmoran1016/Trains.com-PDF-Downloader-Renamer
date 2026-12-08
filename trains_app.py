@@ -16,6 +16,7 @@ import logging
 import random
 import datetime
 import threading
+import tempfile
 from calendar import month_name, month_abbr as _month_abbr
 from pathlib import Path
 from email.utils import parsedate_to_datetime
@@ -27,6 +28,8 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 try:
     import pypdf
     from pypdf.generic import DecodedStreamObject, NameObject
+    from pypdf._utils import parse_iso8824_date
+    from pypdf.xmp import DC_NAMESPACE, PDF_NAMESPACE, RDF_NAMESPACE, XMP_NAMESPACE, XmpInformation
     _PYPDF_AVAILABLE = True
 except ImportError:
     _PYPDF_AVAILABLE = False
@@ -468,7 +471,7 @@ def _clear_stale_progress_completion(
     destination_dir: str,
     prefix: str,
     flat: bool,
-    existing_index: set[tuple[str, str]] | None = None,
+    existing_index: dict[tuple[str, str], list[Path]] | None = None,
     completed_set: set | None = None,
 ) -> bool:
     """Clear saved completion state only when the corresponding PDF is absent."""
@@ -582,8 +585,7 @@ def rename_and_move(src_path: str, dest_dir: str, hint_prefix: str | None,
         dest = _unique_path(os.path.join(dest_dir, os.path.basename(src_path)))
 
     shutil.move(src_path, dest)
-    if year:
-        _stamp_pdf_metadata(dest, mname, year, warn_fn=log_fn)
+    _stamp_issue_metadata(dest, hint_prefix, issue_url, mname, year, log_fn)
 
     if not _verify_pdf(dest):
         log_fn(f"  [corrupt] {os.path.basename(dest)} — restoring source")
@@ -766,16 +768,16 @@ def _existing_pdf_identity(path: Path, prefix: str) -> tuple[str, str]:
     return "slug", path.stem.casefold()
 
 
-def _index_existing_downloads(dest_dir: str, prefix: str) -> set[tuple[str, str]]:
+def _index_existing_downloads(dest_dir: str, prefix: str) -> dict[tuple[str, str], list[Path]]:
     """Index issue identities already present anywhere below a magazine folder."""
-    identities = set()
+    identities = {}
     root = Path(dest_dir)
     if not root.is_dir():
         return identities
     for path in root.rglob("*"):
         if path.is_file() and path.suffix.casefold() == ".pdf":
             try:
-                identities.add(_existing_pdf_identity(path, prefix))
+                identities.setdefault(_existing_pdf_identity(path, prefix), []).append(path)
             except OSError:
                 continue
     return identities
@@ -793,12 +795,19 @@ def issue_already_on_disk(
     dest_dir: str,
     prefix: str,
     flat: bool,
-    existing_index: set[tuple[str, str]] | None = None,
+    existing_index: dict[tuple[str, str], list[Path]] | None = None,
 ) -> bool:
     """Return whether an issue's PDF is present in the destination tree."""
+    return bool(_existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index))
+
+
+def _existing_issue_paths(
+    issue_url: str, dest_dir: str, prefix: str, flat: bool,
+    existing_index: dict[tuple[str, str], list[Path]] | None = None,
+) -> list[Path]:
     identity = _issue_identity(issue_url, prefix)
     if identity is None:
-        return False
+        return []
 
     parsed = parse_pdf_filename(
         _issue_slug_from_url(issue_url) + ".pdf", hint_prefix=prefix
@@ -809,15 +818,27 @@ def issue_already_on_disk(
     else:
         stem = _issue_slug_from_url(issue_url)
         target_dir = Path(dest_dir)
-    if stem:
-        if (target_dir / (stem + ".pdf")).exists() or any(
-            target_dir.glob(f"{stem}-[0-9]*.pdf")
-        ):
-            return True
-
-    if existing_index is None:
+    exact = target_dir / (stem + ".pdf")
+    paths = [exact] if exact.is_file() else []
+    paths.extend(path for path in target_dir.glob(f"{stem}-[0-9]*.pdf") if path.is_file())
+    if existing_index is None and not paths:
         existing_index = _index_existing_downloads(dest_dir, prefix)
-    return identity in existing_index
+    return list(dict.fromkeys([*paths, *(existing_index or {}).get(identity, [])]))
+
+
+def _repair_existing_issue(issue_url, dest_dir, prefix, flat, existing_index, log_fn):
+    paths = _existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index)
+    if paths:
+        parsed = parse_pdf_filename(_issue_slug_from_url(issue_url) + ".pdf", prefix)
+        _, year, month = parsed or (None, None, None)
+        for path in paths:
+            if not flat and any(parent.name.casefold() == "special issues" for parent in path.parents):
+                continue
+            if _stamp_issue_metadata(
+                str(path), prefix, issue_url, month, year, log_fn, fill_missing=True,
+            ):
+                log_fn(f"  Metadata updated: {path}")
+    return bool(paths)
 
 
 # ------------------------------------------------------------------------------
@@ -896,10 +917,10 @@ def parse_pdf_filename(filepath: str, hint_prefix: str | None = None):
     if not prefix:
         return None
 
-    # Archive slugs use full month names, e.g. "october-2026".
+    # Archive slugs and library titles can both contain full month names.
     full_month_pattern = "|".join(re.escape(month) for month in ALL_MONTHS)
     m = re.search(
-        rf"({full_month_pattern})[_\-](\d{{4}})(?:\D|$)",
+        rf"({full_month_pattern})[ _,\-]+(\d{{4}})(?:\D|$)",
         name,
         re.IGNORECASE,
     )
@@ -1065,124 +1086,208 @@ def _extract_date_from_pdf(filepath: str):
     return None
 
 
-def _xml_escape(text: str) -> str:
-    """Escape the five predefined XML entities."""
-    return (text
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace('"', "&quot;")
-            .replace("'", "&apos;"))
-
-
-def _build_xmp(title: str, mname: str | None, year: str, author: str = "") -> bytes:
-    """Build a minimal XMP metadata packet for a magazine issue."""
-    mnum = MONTH_NUM_FROM_NAME.get(mname, 1) if mname else 1
-    date_str = f"{year}-{mnum:02d}-01"
-    safe_title  = _xml_escape(title)
-    safe_author = _xml_escape(author)
-    creator_xml = (
-        f'      <dc:creator><rdf:Seq><rdf:li>{safe_author}</rdf:li></rdf:Seq></dc:creator>\n'
-        if author else ""
+def _publication_prefix(path: str) -> str | None:
+    return _guess_prefix(Path(path).stem) or next(
+        (parent.name.upper() for parent in Path(path).parents
+         if parent.name.upper() in PREFIX_TO_TITLE),
+        None,
     )
-    return (
-        '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
-        '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
-        '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
-        '    <rdf:Description rdf:about=""\n'
-        '        xmlns:dc="http://purl.org/dc/elements/1.1/"\n'
-        '        xmlns:xmp="http://ns.adobe.com/xap/1.0/">\n'
-        '      <dc:title><rdf:Alt>'
-        f'<rdf:li xml:lang="x-default">{safe_title}</rdf:li>'
-        '</rdf:Alt></dc:title>\n'
-        f'{creator_xml}'
-        f'      <xmp:CreateDate>{date_str}T00:00:00</xmp:CreateDate>\n'
-        '    </rdf:Description>\n'
-        '  </rdf:RDF>\n'
-        '</x:xmpmeta>\n'
-        '<?xpacket end="w"?>'
-    ).encode("utf-8")
 
 
-def _stamp_pdf_metadata(path: str, mname: str | None, year: str, warn_fn=None) -> bool:
-    """
-    Write title, month/year into both the PDF info dictionary and XMP metadata.
-    Returns True if metadata was written, False if already present or on any error.
-    warn_fn, if provided, is called with a message string on failure.
-    """
+def _title_from_filename(stem: str) -> str:
+    return re.sub(r"[-_]+", " ", stem).strip().title()
+
+
+def _stamp_issue_metadata(path, prefix, issue_url, month, year, log_fn, *, fill_missing=False):
+    slug = _issue_slug_from_url(issue_url) if issue_url else None
+    is_special = issue_url and "/special-issues/" in urlsplit(issue_url).path.casefold()
+    if prefix and slug and (is_special or not year):
+        return _stamp_pdf_metadata(
+            path, None, None, warn_fn=log_fn, prefix=prefix, title=_title_from_filename(slug),
+        )
+    if year:
+        return _stamp_pdf_metadata(path, month, year, warn_fn=log_fn, fill_missing=fill_missing)
+    return False
+
+
+def _issue_metadata(prefix: str, month: str | None, year: str | None, title: str | None = None):
+    publication = PREFIX_TO_TITLE.get(prefix, prefix)
+    if title:
+        return {
+            "/Title": title, "/Author": publication,
+            "/Subject": publication, "/Keywords": publication,
+        }
+
+    period = f"{month} {year}" if month else year
+    month_number = MONTH_NUM_FROM_NAME.get(month, 1)
+    return {
+        "/Title": f"{publication} - {month}, {year}" if month else f"{publication} - {year}",
+        "/Author": publication,
+        "/Subject": period,
+        "/Keywords": f"{month}, {year}" if month else year,
+        "/CreationDate": f"D:{year}{month_number:02d}01000000",
+    }
+
+
+def _xmp_creation_date(xmp):
+    try:
+        return xmp.xmp_create_date if xmp else None
+    except ValueError:
+        return None
+
+
+def _sync_xmp(xmp, metadata):
+    """Update the fields shared with PDF Info while retaining other XMP properties."""
+    xmp = xmp or XmpInformation.create()
+    # Existing packets may declare prefixes only inside a publisher's description.
+    # Declare the prefixes used by pypdf's setters in scope for every description.
+    for prefix, namespace in (
+        ("dc", DC_NAMESPACE), ("pdf", PDF_NAMESPACE),
+        ("rdf", RDF_NAMESPACE), ("xmp", XMP_NAMESPACE),
+    ):
+        if not xmp.rdf_root.hasAttribute(f"xmlns:{prefix}"):
+            xmp.rdf_root.setAttribute(f"xmlns:{prefix}", namespace)
+    changed = False
+
+    for field, key in (("dc_title", "/Title"), ("dc_description", "/Subject")):
+        value = metadata.get(key)
+        entries = getattr(xmp, field)
+        if value and entries.get("x-default") != value:
+            setattr(xmp, field, {**entries, "x-default": value})
+            changed = True
+
+    author = metadata.get("/Author")
+    creators = xmp.dc_creator
+    if author and creators[:1] != [author] and ", ".join(creators) != author:
+        xmp.dc_creator = [author, *(entry for entry in creators if entry != author)]
+        changed = True
+
+    keywords = metadata.get("/Keywords")
+    if keywords:
+        if xmp.pdf_keywords != keywords:
+            xmp.pdf_keywords = keywords
+            changed = True
+        subjects = xmp.dc_subject
+        missing = [
+            keyword for part in keywords.split(",")
+            if (keyword := part.strip()) and keyword not in subjects
+        ]
+        if missing:
+            xmp.dc_subject = list(dict.fromkeys([*subjects, *missing]))
+            changed = True
+
+    try:
+        creation_date = parse_iso8824_date(metadata.get("/CreationDate"))
+    except ValueError:
+        creation_date = None
+    if creation_date:
+        creation_date = creation_date.astimezone(datetime.timezone.utc) if creation_date.tzinfo else (
+            creation_date.replace(tzinfo=datetime.timezone.utc)
+        )
+        current = _xmp_creation_date(xmp)
+        if current is not None and current.tzinfo is None:
+            current = current.replace(tzinfo=datetime.timezone.utc)
+        if current != creation_date:
+            xmp.xmp_create_date = creation_date
+            changed = True
+
+    return xmp if changed else None
+
+
+def _stamp_pdf_metadata(
+    path: str, mname: str | None, year: str | None, warn_fn=None, *,
+    prefix: str | None = None, title: str | None = None, fill_missing: bool = False,
+) -> bool:
+    """Synchronize PDF Info and XMP, replacing the original only after a successful save."""
     if not _PYPDF_AVAILABLE:
         return False
-    tmp = path + ".meta_tmp"
+
+    tmp = None
     try:
-        file_size = os.path.getsize(path)
-        if file_size > 50 * 1024 * 1024:  # warn for PDFs over 50 MB
-            logger.warning(
-                f"Large PDF ({file_size // (1024 * 1024)} MB): loading "
-                f"{os.path.basename(path)} into memory for metadata update"
-            )
-        stem = os.path.splitext(os.path.basename(path))[0]
-        prefix = stem.split("-")[0].upper()
-        mag_name = PREFIX_TO_TITLE.get(prefix, prefix)
-        if mname:
-            mnum = MONTH_NUM_FROM_NAME.get(mname, 1)
-            title = f"{mag_name} - {mname}, {year}"
-            metadata = {
-                "/Title":        title,
-                "/Author":       mag_name,
-                "/Subject":      f"{mname} {year}",
-                "/Keywords":     f"{mname}, {year}",
-                "/CreationDate": f"D:{year}{mnum:02d}01000000",
-            }
-        else:
-            title = f"{mag_name} - {year}"
-            metadata = {
-                "/Title":        title,
-                "/Author":       mag_name,
-                "/Subject":      year,
-                "/Keywords":     year,
-                "/CreationDate": f"D:{year}0101000000",
-            }
-        # Read entire file into memory so pypdf never needs the file handle later
-        with open(path, "rb") as f:
-            data = f.read()
-        reader = pypdf.PdfReader(io.BytesIO(data))
-        existing = reader.metadata or {}
-        if existing.get("/Title") == title and existing.get("/Author") == mag_name:
-            return False  # already stamped with correct title and author — skip rewrite
-        # clone_from (pypdf 3.1+) properly owns all objects so add_metadata
-        # reliably overrides the existing /Info dict.  Fall back to page-by-page
-        # copy on older builds; that also starts with a clean info object.
-        try:
+        with open(path, "rb") as source:
+            original = os.fstat(source.fileno())
+            reader = pypdf.PdfReader(source)
+            existing = reader.metadata or {}
+            prefix = prefix or Path(path).stem.split("-", 1)[0].upper()
+            desired = _issue_metadata(prefix, mname, year, title=title)
+            try:
+                xmp = reader.xmp_metadata
+                if xmp is not None:
+                    decoded = DecodedStreamObject()
+                    decoded.set_data(xmp.stream.get_data())
+                    xmp = XmpInformation(decoded)
+            except pypdf.errors.PdfReadError:
+                xmp = None
+            if title or fill_missing:
+                # Retain metadata supplied by the publisher or updated by the user.
+                default_date = desired.pop("/CreationDate", None)
+                xmp_values = {
+                    "/Title": xmp.dc_title.get("x-default"),
+                    "/Author": ", ".join(xmp.dc_creator),
+                    "/Subject": xmp.dc_description.get("x-default"),
+                    "/Keywords": xmp.pdf_keywords or ", ".join(xmp.dc_subject),
+                } if xmp else {}
+                desired = {
+                    key: str(existing.get(key) or "").strip() or xmp_values.get(key) or value
+                    for key, value in desired.items()
+                }
+                date = existing.get("/CreationDate")
+                xmp_date = _xmp_creation_date(xmp)
+                if isinstance(date, str) and date.strip():
+                    desired["/CreationDate"] = date
+                elif xmp_date:
+                    desired["/CreationDate"] = xmp_date.strftime("D:%Y%m%d%H%M%S")
+                elif default_date:
+                    desired["/CreationDate"] = default_date
+
+            info_changes = {key: value for key, value in desired.items() if existing.get(key) != value}
+            xmp_changes = _sync_xmp(xmp, desired)
+            if not info_changes and xmp_changes is None:
+                return False
+            if reader.is_encrypted or any(
+                field.get("/FT") == "/Sig" and field.get("/V")
+                for field in (reader.get_fields() or {}).values()
+            ):
+                raise ValueError("Changing metadata would affect PDF encryption or signatures")
+
             writer = pypdf.PdfWriter(clone_from=reader)
-        except TypeError:
-            writer = pypdf.PdfWriter()
-            for page in reader.pages:
-                writer.add_page(page)
-        # Write PDF info dictionary (traditional metadata)
-        writer.add_metadata(metadata)
-        # Write XMP metadata (modern standard, read by Grimoire and similar apps)
-        xmp_stream = DecodedStreamObject()
-        xmp_stream.set_data(_build_xmp(title, mname, year, author=mag_name))
-        xmp_stream[NameObject("/Type")] = NameObject("/Metadata")
-        xmp_stream[NameObject("/Subtype")] = NameObject("/XML")
-        writer._root_object[NameObject("/Metadata")] = writer._add_object(xmp_stream)
-        with open(tmp, "wb") as f:
-            writer.write(f)
+            writer.add_metadata(info_changes)
+            if xmp_changes is not None:
+                xmp_stream = DecodedStreamObject()
+                xmp_stream.set_data(xmp_changes.stream.get_data())
+                xmp_stream[NameObject("/Type")] = NameObject("/Metadata")
+                xmp_stream[NameObject("/Subtype")] = NameObject("/XML")
+                writer.root_object[NameObject("/Metadata")] = writer._add_object(xmp_stream)
+
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=Path(path).parent, prefix=".pdf-metadata-", suffix=".tmp", delete=False,
+            ) as output:
+                tmp = output.name
+                writer.write(output)
+
+        with open(tmp, "rb") as output:
+            updated = pypdf.PdfReader(output)
+            if not updated.pages or any(updated.metadata.get(key) != value for key, value in desired.items()):
+                raise ValueError("The updated PDF failed validation")
+            if _sync_xmp(updated.xmp_metadata, desired) is not None:
+                raise ValueError("The updated PDF has incomplete XMP metadata")
+        current = os.stat(path)
+        if (current.st_size, current.st_mtime_ns) != (original.st_size, original.st_mtime_ns):
+            raise ValueError("The PDF changed while its metadata was being updated")
         os.replace(tmp, path)
         return True
-    except Exception as e:
-        msg = f"  Warning: metadata update failed for {os.path.basename(path)}: {e}"
+    except Exception as error:
+        msg = f"  Warning: metadata update failed for {os.path.basename(path)}: {error}"
         logger.warning(msg)
         if warn_fn:
             warn_fn(msg)
         return False
     finally:
-        # Always remove the temp file if it was left behind by any error path
-        if os.path.exists(tmp):
+        if tmp:
             try:
-                os.unlink(tmp)
-            except OSError as _oe:
-                logger.warning(f"Could not remove temp metadata file {tmp}: {_oe}")
+                Path(tmp).unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning("Could not remove temporary metadata file %s: %s", tmp, error)
 
 
 def _unique_path(base_path: str) -> str:
@@ -1318,9 +1423,9 @@ def organize_pdfs(
 
     issues_by_prefix_year: dict[str, dict[str, set[str]]] = {}
 
-    def _metadata_details(path, mname, year):
+    def _metadata_details(path, mname, year, **issue):
         warnings = []
-        updated = _stamp_pdf_metadata(path, mname, year, warn_fn=warnings.append)
+        updated = _stamp_pdf_metadata(path, mname, year, warn_fn=warnings.append, **issue)
         if updated:
             summary.metadata_stamped += 1
         if warnings:
@@ -1346,8 +1451,12 @@ def organize_pdfs(
         fpath = os.path.join(root, fname)
         _status(f"Organizing PDF {file_idx + 1} of {total_pdfs}: {fname}")
         try:
-            parsed = parse_pdf_filename(fpath, hint_prefix)
-            if not parsed:
+            known_publication = _publication_prefix(fpath)
+            publication = hint_prefix or known_publication
+            in_specials = Path(root).name.casefold() == "special issues"
+            named_special = in_specials and not _guess_prefix(Path(fname).stem)
+            parsed = None if named_special else parse_pdf_filename(fpath, publication)
+            if not parsed and not (known_publication or (in_specials and publication)):
                 _log(
                     f"[unrecognized] {fname}\nFile: {fpath}"
                     "\nReason: No publication date found in the filename or PDF content."
@@ -1356,9 +1465,6 @@ def organize_pdfs(
                 )
                 summary.unrecognized += 1
                 continue
-            new_stem, year, mname = parsed
-            prefix = new_stem.split("-", 1)[0].upper()
-
             if not _verify_pdf(fpath):
                 _log(
                     f"[corrupt] {fname}\nFile: {fpath}"
@@ -1368,6 +1474,16 @@ def organize_pdfs(
                 summary.corrupt += 1
                 continue
 
+            if not parsed:
+                metadata = _metadata_details(
+                    fpath, None, None, prefix=publication, title=_title_from_filename(Path(fname).stem),
+                )
+                _log(f"[unchanged] {fname}\nFile: {fpath}\n{metadata}")
+                summary.already_correct += 1
+                continue
+
+            new_stem, year, mname = parsed
+            prefix = new_stem.split("-", 1)[0].upper()
             _record_issue(prefix, year, mname)
 
             year_dir = os.path.join(dest_dir, year)
@@ -2650,9 +2766,8 @@ class DownloadWorker(QThread):
                         existing_index = existing_issue_indexes[
                             _download_index_key(dest_dir, prefix)
                         ]
-                        if issue_already_on_disk(
-                            issue_url, dest_dir, prefix, flat,
-                            existing_index=existing_index,
+                        if _repair_existing_issue(
+                            issue_url, dest_dir, prefix, flat, existing_index, self._log,
                         ):
                             self._log(f"[exists] {issue_url}")
                             completed_set.add(issue_url)
@@ -3347,14 +3462,10 @@ class MissingIssuesWorker(QThread):
                 else:
                     # Special issue — skip if already downloaded in a prior run
                     special_key_value = progress_key(url, special_dir, True)
-                    if issue_already_on_disk(
-                        url,
-                        special_dir,
-                        self.prefix,
-                        flat=True,
-                        existing_index=existing_issue_indexes[
-                            _download_index_key(special_dir, self.prefix)
-                        ],
+                    if _repair_existing_issue(
+                        url, special_dir, self.prefix, True,
+                        existing_issue_indexes[_download_index_key(special_dir, self.prefix)],
+                        self._log,
                     ):
                         _record_progress_completion(progress, url, special_key_value)
                         downloaded_specials.add(special_key_value)
@@ -3402,14 +3513,10 @@ class MissingIssuesWorker(QThread):
                     break
 
                 scoped_key_value = progress_key(url, self.dest_dir, False)
-                if issue_already_on_disk(
-                    url,
-                    self.dest_dir,
-                    self.prefix,
-                    flat=False,
-                    existing_index=existing_issue_indexes[
-                        _download_index_key(self.dest_dir, self.prefix)
-                    ],
+                if _repair_existing_issue(
+                    url, self.dest_dir, self.prefix, False,
+                    existing_issue_indexes[_download_index_key(self.dest_dir, self.prefix)],
+                    self._log,
                 ):
                     self._log(f"[exists] {month} {year}")
                     completed_set.add(url)
