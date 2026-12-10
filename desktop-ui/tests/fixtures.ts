@@ -14,6 +14,7 @@ export async function desktopFixture(
     update?: { version: string; notes?: string | null } | null;
     updateError?: string;
     installError?: string;
+    holdInstall?: boolean;
     portable?: boolean;
   } = {},
 ) {
@@ -339,8 +340,10 @@ export async function desktopFixture(
         listeners.get("close-requested")?.forEach((listener) => listener(null)),
     };
     (window as unknown as { __TRAINS_QA__: typeof qa }).__TRAINS_QA__ = qa;
+    let finishInstall: (() => void) | undefined;
     (window as any).__TRAINS_UPDATER_QA__ = {
       records: updaterRecords,
+      finishInstall: () => finishInstall?.(),
       getVersion: async () => "2.0.0",
       isPortable: async () => !!options.portable,
       check: async () => {
@@ -355,10 +358,13 @@ export async function desktopFixture(
         }) => void,
       ) => {
         updaterRecords.push({ action: "install" });
-        onProgress({ downloaded: 0, total: 100 });
-        await new Promise((resolve) => setTimeout(resolve, 80));
+        const completion = options.holdInstall
+          ? new Promise<void>((resolve) => {
+              finishInstall = resolve;
+            })
+          : Promise.resolve();
         onProgress({ downloaded: 65, total: 100 });
-        await new Promise((resolve) => setTimeout(resolve, 80));
+        await completion;
         if (options.installError) throw new Error(options.installError);
         onProgress({ downloaded: 100, total: 100 });
       },

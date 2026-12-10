@@ -52,7 +52,10 @@ test("choosing Later leaves installation available through Settings", async ({
 });
 
 test("accepted update reports progress then relaunches", async ({ page }) => {
-  await desktopFixture(page, { update: { version: "2.0.1" } });
+  await desktopFixture(page, {
+    update: { version: "2.0.1" },
+    holdInstall: true,
+  });
   await page.goto("/");
   const dialog = page.getByRole("dialog", { name: "Update available" });
   await expect(dialog).toBeVisible();
@@ -61,6 +64,9 @@ test("accepted update reports progress then relaunches", async ({ page }) => {
     .click();
   await expect(dialog).toContainText("Downloading update");
   await expect(dialog).toContainText("65%");
+  await page.evaluate(() =>
+    (window as any).__TRAINS_UPDATER_QA__.finishInstall(),
+  );
   await expect
     .poll(() =>
       page.evaluate(() =>
@@ -72,7 +78,9 @@ test("accepted update reports progress then relaunches", async ({ page }) => {
     .toEqual(["check", "install", "relaunch"]);
 });
 
-test("an install failure stays visible and does not relaunch", async ({ page }) => {
+test("an install failure stays visible and does not relaunch", async ({
+  page,
+}) => {
   await desktopFixture(page, {
     update: { version: "2.0.1" },
     installError: "The signed update could not be installed.",
@@ -83,7 +91,9 @@ test("an install failure stays visible and does not relaunch", async ({ page }) 
   await dialog
     .getByRole("button", { name: "Install and restart", exact: true })
     .click();
-  await expect(dialog).toContainText("The signed update could not be installed.");
+  await expect(dialog).toContainText(
+    "The signed update could not be installed.",
+  );
   expect(
     await page.evaluate(() =>
       (window as any).__TRAINS_UPDATER_QA__.records.some(
@@ -120,10 +130,11 @@ test("a failed manual check stays visible in Settings and can be retried", async
     .click();
   await expect(settings).toContainText("GitHub is unavailable.");
   expect(
-    await page.evaluate(() =>
-      (window as any).__TRAINS_UPDATER_QA__.records.filter(
-        (record: any) => record.action === "check",
-      ).length,
+    await page.evaluate(
+      () =>
+        (window as any).__TRAINS_UPDATER_QA__.records.filter(
+          (record: any) => record.action === "check",
+        ).length,
     ),
   ).toBe(2);
 });
