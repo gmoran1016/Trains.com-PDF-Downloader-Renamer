@@ -2,6 +2,7 @@ import type { Page } from "@playwright/test";
 export async function desktopFixture(
   page: Page,
   options: {
+    report?: "library" | "catalog";
     dark?: boolean;
     outcome?: string;
     expanded?: boolean;
@@ -20,6 +21,7 @@ export async function desktopFixture(
     const settings = {
       base_dir:
         "D:/Railroad archive/Magazines/a very long folder name with spaces/Collected issues",
+      library_dir: "D:/Library",
       track_plans_dir: "D:/Track plans",
       cookies_path: "D:/Private/session_cookies.json",
       headless: false,
@@ -61,6 +63,7 @@ export async function desktopFixture(
     let current = {
       settings,
       settings_error: null,
+      paused: false,
       busy: outcome === "running",
       job: {
         outcome,
@@ -137,6 +140,80 @@ export async function desktopFixture(
       current.error_count = 0;
       current.warning_count = 2;
     }
+    const library = options.report === "library";
+    const header = {
+      id: "job-example",
+      kind: library ? "organize" : "track-plans",
+      at: 1796760000000,
+      outcome: "success",
+      folder: "D:/Library",
+      library,
+      catalog: !library,
+    };
+    const inventory = [
+      {
+        source: "D:/Library/MRR/2024/January.pdf",
+        prefix: "MRR",
+        year: "2024",
+        month: "January",
+        status: "present",
+        metadata: { "/Title": "January issue" },
+      },
+    ];
+    const details = library
+      ? {
+          mode: "scan",
+          scan_complete: true,
+          scanned: 1,
+          dest_dir: "D:/Library",
+          inventory,
+          items: inventory,
+          coverage: [
+            {
+              prefix: "MRR",
+              year: "2024",
+              schedule: "known monthly",
+              present: ["January"],
+              missing: ["February", "March"],
+            },
+            {
+              prefix: "CTR",
+              year: "2023",
+              schedule: "known quarterly",
+              present: [],
+              missing: ["June"],
+            },
+          ],
+          missing_by_prefix_year: {
+            MRR: { "2024": ["February", "March"] },
+            CTR: { "2023": ["June"] },
+          },
+        }
+      : {
+          catalog_only: true,
+          counts: { available: 2 },
+          items: [
+            {
+              title: "Mountain loop",
+              url: "https://www.trains.com/loop/",
+              status: "available",
+            },
+            {
+              title: "Valley yard",
+              url: "https://www.trains.com/yard/",
+              status: "available",
+            },
+          ],
+        };
+    if (options.report) {
+      current.settings.selected_page = library ? "library" : "track-plans";
+      Object.assign(current, {
+        history: [header],
+        organizer_id: library ? header.id : null,
+        organizer_summary: library ? details : null,
+        can_download_missing: library,
+      });
+    }
     const listeners = new Map<string, Set<(value: unknown) => void>>();
     const records: { command: string; args: Record<string, unknown> }[] = [];
     const updaterRecords: { action: string; url?: string }[] = [];
@@ -177,6 +254,17 @@ export async function desktopFixture(
       },
       invoke: async (command: string, args: Record<string, unknown> = {}) => {
         records.push({ command, args });
+        if (command === "get_report")
+          return { header, summary: details, options: {}, logs: [] };
+        if (
+          [
+            "open_local",
+            "repeat_job",
+            "export_report",
+            "forget_session",
+          ].includes(command)
+        )
+          return null;
         if (command === "is_portable") return !!options.portable;
         if (command === "get_snapshot") return structuredClone(current);
         if (command === "update_settings") {
@@ -198,6 +286,12 @@ export async function desktopFixture(
           current.can_download_missing = false;
           emit();
           return structuredClone(current);
+        }
+        if (command === "readiness") return { chrome: true, writable: true };
+        if (command === "pause_job") {
+          current.paused = !!args.paused;
+          emit();
+          return null;
         }
         if (command === "stop_job") {
           current.job.stop_requested = true;
@@ -255,7 +349,10 @@ export async function desktopFixture(
         return options.update ?? null;
       },
       install: async (
-        onProgress: (progress: { downloaded: number; total: number | null }) => void,
+        onProgress: (progress: {
+          downloaded: number;
+          total: number | null;
+        }) => void,
       ) => {
         updaterRecords.push({ action: "install" });
         onProgress({ downloaded: 0, total: 100 });

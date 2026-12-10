@@ -197,14 +197,42 @@ def test_worker_dispatches_all_job_kinds(monkeypatch):
         "event": "progress",
         "message": "2 / 4 issues · almost done",
     } in emitted_by_job[0]
-    assert {
-        "event": "progress",
-        "per_magazine": {"Model Railroader": {"done": 1, "total": 2}},
-    } in emitted_by_job[0]
-    assert {
-        "event": "progress",
-        "message": "2 / 4 issues · almost done",
-    } in emitted_by_job[0]
+
+
+def test_worker_dispatch_passes_archive_and_track_selection_options(monkeypatch):
+    worker_main = _worker_main()
+    constructed = []
+    module = _fake_trains_app(constructed)
+    monkeypatch.setitem(sys.modules, "trains_app", module)
+    magazine_options = {
+        "magazines": ["Model Railroader"], "base_dir": "D:/Library",
+        "headless": True, "test_mode": False, "cookies_path": None,
+        "newest_first": True, "include_specials": False,
+        "catalog_only": True, "selected_urls": ["https://example.invalid/mrr/january-2024/"],
+        "start_year": 2020, "end_year": 2024, "recent_only": True,
+        "new_only": True, "max_pages": 17,
+    }
+    worker_main._job_worker(
+        worker_main.StartCommand("job-mag", "magazines", magazine_options), module
+    )
+    track_options = {
+        "destination_dir": "D:/Plans", "cookies_path": None,
+        "catalog_only": True, "selected_urls": ["https://example.invalid/plan/"],
+        "full_scan": True,
+    }
+    worker_main._job_worker(
+        worker_main.StartCommand("job-track", "track-plans", track_options), module
+    )
+    assert constructed[0][2] == {
+        "include_specials": False, "catalog_only": True,
+        "selected_urls": magazine_options["selected_urls"],
+        "start_year": 2020, "end_year": 2024, "recent_only": True,
+        "new_only": True, "max_pages": 17,
+    }
+    assert constructed[1][2] == {
+        "catalog_only": True, "selected_urls": track_options["selected_urls"],
+        "full_scan": True,
+    }
 
 
 def test_run_job_does_not_start_when_cancelled_before_worker_start(monkeypatch):

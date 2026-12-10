@@ -5,14 +5,14 @@
   <p>
     <a href="../../releases/latest"><img alt="Latest GitHub release" src="https://img.shields.io/github/v/release/gmoran1016/Trains.com-PDF-Downloader-Renamer?display_name=tag&style=for-the-badge&label=Latest%20release"></a>
   </p>
-  <p><a href="#download">Download for your platform</a> · <a href="#whats-new-in-v203">What’s new in v2.0.3</a> · <a href="#running-from-source">Build from source</a></p>
+  <p><a href="#download">Download for your platform</a> · <a href="#whats-new-in-v210">What’s new in v2.1.0</a> · <a href="#running-from-source">Build from source</a></p>
 </div>
 
 > **Upgrading from v1.x?** Install v2.0.0 once from the [latest GitHub release](../../releases/latest). Earlier versions do not include the updater; later signed releases can be installed from the app after you approve them.
 
 ## Contents
 
-[Download](#download) · [What’s new](#whats-new-in-v203) · [Updating](#updating) · [Supported magazines](#supported-magazines) · [Features](#features) · [Authentication](#authentication) · [PDF naming](#pdf-naming--organization) · [Build and test](#running-from-source)
+[Download](#download) · [What’s new](#whats-new-in-v210) · [Updating](#updating) · [Supported magazines](#supported-magazines) · [Features](#features) · [Authentication](#authentication) · [PDF naming](#pdf-naming--organization) · [Build and test](#running-from-source)
 
 ## Download
 
@@ -30,13 +30,9 @@ All files are also listed on the [Releases page](../../releases/latest). Downloa
 
 > **macOS:** On first launch, right-click the app and choose **Open** to bypass Gatekeeper.
 
-## What’s new in v2.0.3
+## What’s new in v2.1.0
 
-- **Reliable resume:** the app checks the selected folder before skipping an issue and retries when its PDF is missing.
-- **Retryable unavailable issues:** read-only pages are no longer saved as completed, so issues can be retried after their PDFs become available.
-- **Consistent missing-issue checks:** regular issues and cached special issues are rechecked against files on disk.
-
-See the [full v2.0.3 release notes](docs/releases/v2.0.3.md).
+The working build adds Library, preview and copy, selective downloads, and saved run reports. The release links above point to the latest published version, which may be older. See the [2.1.0 notes and migration guide](docs/releases/v2.1.0.md).
 
 ## Updating
 
@@ -54,7 +50,7 @@ Release signing and rollout instructions are in [docs/UPDATES.md](docs/UPDATES.m
 |----------|--------|----------|
 | Model Railroader | MRR | Monthly |
 | Trains Magazine | TRN | Monthly |
-| Classic Toy Trains | CTT | Monthly |
+| Classic Toy Trains | CTT | Varies by year |
 | Classic Trains | CTR | Quarterly (Mar/Jun/Sep/Dec) |
 | Garden Railways | GRW | Seasonal / archived (variable) |
 
@@ -69,19 +65,20 @@ Release signing and rollout instructions are in [docs/UPDATES.md](docs/UPDATES.m
 - Scan the paginated [Model Railroader Track Plan Database](https://www.trains.com/mrr/how-to/track-plan-database/) and save plans under their original filenames in a separate folder. Existing downloads are skipped.
 - Reuse one signed-in browser session for magazines and track plans. Archive discovery uses authenticated HTML requests to avoid loading images, scripts, and embedded frames for every archive page; Chrome remains available as a fallback.
 - Pace archive requests and retry temporary access blocks after a longer cooldown, respecting the site's retry instructions. Stop remains available during the wait. Incomplete scans are reported as failures, preserving issues already found.
-- Remember magazine and track plan folders, cookie path, headless mode, sort order, and magazine selections. Choose newest-first or oldest-first; use test mode to scan only the first three archive pages.
+- Preview a catalog, search it and download a selection. Limit magazine discovery by year, recent issues or the first three archive pages. The download button writes real PDFs even with a page limit.
+- Track plans remember each source and saved path in the destination. Use full rescan when the publisher changes a plan.
 
-### Organize PDFs
+### Library and Organize
 
-- Rename and sort PDFs into `YYYY/` folders with consistent names such as `MRR-01-January-2024.pdf`.
-- Stamp PDF info and XMP metadata with Title, Subject, Keywords, and Creation Date.
-- Verify PDF integrity; keep corrupt or truncated inputs in place and report them for recovery.
-- Preserve destination conflicts and report moved, existing, unrecognized, corrupt, metadata, and missing-issue counts.
-- Report missing issues by magazine and year using known publication schedules; seasonal and variable archives do not receive invented monthly gaps. Fetch missing issues after organizing a single magazine.
+1. **Library** checks an existing folder without changing its PDFs. Review the inventory, unreadable files, duplicate hashes and coverage by publication. Use a full recheck after restoring files with preserved timestamps.
+2. **Organize** can preview an import, copy files or move them into year folders. Metadata updates are optional. Applying checks the filesystem again. Keep backups before changing metadata.
+3. Review the destination coverage and choose a publication, years and months to repair. Undated specials are optional. The app refreshes coverage after a repair. Repeat the scan after changing files elsewhere.
+
+A complete scan means traversal finished. Publication schedules are estimates. Unknown schedules produce no automatic gaps. A year range limits coverage reporting and leaves the scope of a file import unchanged.
 
 ### Desktop app
 
-- Use separate Magazines, Track Plans, and Organize work areas with shared settings, readable text, independent scrolling, and pinned workflow actions.
+- Use separate Magazines, Track Plans, Library and Organize work areas with shared settings, readable text, independent scrolling, and pinned workflow actions.
 - View per-magazine issue counts and status in Activity; expand or resize the progress area.
 - Filter retained activity, page through events, review error counts, copy failures, and clear history explicitly. Status labels accompany colors.
 - Minimize to the system tray. Closing during a download offers to minimize, stop and quit, or cancel.
@@ -92,9 +89,7 @@ Release signing and rollout instructions are in [docs/UPDATES.md](docs/UPDATES.m
 
 ## Authentication
 
-A trains.com subscription is required. On first use, open **Settings** and leave the cookie file path set to `session_cookies.json`. In **Magazines**, leave **Keep magazine browser hidden** unchecked, select the publications, and click **Download selected magazines**. Chrome opens for you to sign in manually. Credentials are never stored; only the JSON session cookie is saved for reuse. Treat that file as sensitive and do not share it.
-
-The Track Plans workflow uses the same cookie file and sign-in process. If the saved session is no longer valid, its browser opens for sign-in and saves refreshed cookies for both download workflows.
+Open **Settings → Sign in** and complete your subscription login in Chrome. Use **Verify session** to check saved access, **Refresh session** to sign in again, or **Forget session** to remove the local file. If hidden mode fails, use visible Chrome. Treat session cookies like a password. See the [authentication guide](docs/AUTHENTICATION_GUIDE.md).
 
 The app avoids a ChromeDriver 154 crash on Windows by disabling automatic attachment to embedded frames. Frames still display normally and accept manual input; the downloader automates the main page. A driver crash can leave Chrome open even though the downloader has lost its connection.
 
@@ -126,7 +121,7 @@ TrainsMagazines/
 └── GRW/
 ```
 
-The **Organize** tab can also rename and sort any existing folder of PDFs independently of the downloader. After organizing, the app stamps each valid PDF with correct metadata (Title, Subject, Keywords, Creation Date), leaves corrupt inputs in place for recovery, reports destination conflicts, and lists missing issues separately for each detected magazine and year.
+Organize can import an existing collection independently. The move journal records file locations. It cannot restore edited metadata.
 
 ---
 
@@ -161,6 +156,8 @@ npm ci
 npm run build
 npm test
 ```
+
+For installed Edge, set `PLAYWRIGHT_CHANNEL=msedge` before running the browser tests. The desktop entry point is Tauri. The former standalone Python window has been removed. QtCore still provides worker threads and signals.
 
 The development requirements include both the application dependencies and pytest. Pytest uses the repository-local `.pytest-tmp` and `.pytest-cache-local` directories, so the command does not depend on shared machine-wide paths.
 
@@ -197,7 +194,10 @@ desktop-ui/tests/              # rendered workflow, keyboard, theme and layout c
 rust-ui/                       # toolkit-independent Rust controller and worker protocol
 worker_main.py                 # bundled JSON-lines worker entry point
 worker_protocol.py             # versioned worker request/response schema
-trains_app.py                  # retained Python download, organizer, and PDF engine
+trains_app.py                  # download jobs, browser access and PDF engine
+archive_library.py             # inventory, coverage and organization
+archive_http.py                # scoped HTTP requests and redirects
+archive_storage.py             # atomic state, publishing, locking and redaction
 requirements.txt               # runtime pip dependencies
 requirements-dev.txt           # runtime, test, and packaging dependencies
 build.bat                      # local Windows build script

@@ -24,7 +24,7 @@ A cross-platform desktop utility that brings authenticated magazine downloads, t
 
 ## Operating Context
 
-- Runs as a desktop application on Windows, Linux, and macOS. Tauri renders the React interface in the platform webview; the Python worker remains responsible for download, authentication, and PDF-organization behavior. Google Chrome is required; the matching ChromeDriver is downloaded automatically. Windows portable builds require WebView2; the per-user installer provides its bootstrapper.
+- Runs as a desktop application on Windows, Linux, and macOS. Tauri renders the React interface in the platform webview; the Python worker remains responsible for download, authentication, and PDF-organization behavior. Google Chrome is required for online downloads; the matching ChromeDriver is downloaded automatically. Windows portable builds require WebView2; the per-user installer provides its bootstrapper.
 - Magazine downloads require an active Trains.com subscription and access to the requested issue. On first use, the user signs in through a visible Chrome window. The app reuses saved session cookies for the magazine and track-plan workflows.
 - Users choose local magazine and track-plan folders. Settings and resumable-download state persist between sessions.
 - The built-in organizer can process an existing folder of PDFs independently of downloading.
@@ -34,7 +34,7 @@ A cross-platform desktop utility that brings authenticated magazine downloads, t
 - Currently supports Model Railroader, Trains Magazine, Classic Toy Trains, Classic Trains, and Garden Railways.
 - Downloads recent issues from direct PDF links and older flipbook issues through the browser. Some older digitized-only issues, read-only pages, and membership-gated issues are unavailable; the app reports these without counting them as successful downloads.
 - Scans the paginated Model Railroader Track Plan Database, saves plan PDFs under their original filenames, and skips plans already present in the selected folder.
-- Resumes magazine downloads across runs and can download missing issues after organizing a single-magazine collection.
+- Resumes magazine downloads across runs and can download missing issues for one selected publication within a mixed collection.
 - Organizes PDFs into year folders with consistent names and metadata. It validates PDF integrity, leaves corrupt inputs in place, reports destination conflicts, and summarizes missing issues using known publication schedules.
 - An interrupted or blocked archive scan is a failure, not an empty or complete archive. Issues found before the failure are retained and reported.
 - The app is intended for personal use. Users must follow Trains.com terms and only access content available to their subscription.

@@ -38,6 +38,13 @@ export function Activity({
   const [filter, setFilter] = useState("");
   const [scope, setScope] = useState("all");
   const [offset, setOffset] = useState(0);
+  useEffect(() => {
+    if (state.busy) {
+      setOffset(0);
+      setQuery("");
+      setScope("all");
+    }
+  }, [state.busy]);
   const [rows, setRows] = useState<ActivityPage>({ entries: [], total: 0 });
   const [copied, setCopied] = useState<"activity" | "errors" | null>(null);
   const [height, setHeight] = useState(settings.activity_height);
@@ -192,6 +199,20 @@ export function Activity({
             {message}
           </span>
         </div>
+        {state.busy &&
+          state.job_kind !== "account" &&
+          !state.job.stop_requested && (
+            <Button
+              aria-label={state.paused ? "Resume job" : "Pause job"}
+              onClick={() =>
+                void desktopInvoke("pause_job", {
+                  paused: !state.paused,
+                }).catch((e) => onError(errorMessage(e)))
+              }
+            >
+              {state.paused ? "Resume" : "Pause"}
+            </Button>
+          )}
         {state.busy && (
           <Button
             data-layout-critical

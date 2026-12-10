@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""
-Trains.com Magazine Downloader & Organizer
-All-in-one tool: download all trains.com magazines and organize/rename PDFs.
-Requires: Python 3.10+, selenium>=4.6, PyQt5, requests, beautifulsoup4
-"""
+"""Download and PDF engine used by the Trains.com Archive desktop worker."""
 
 import sys
 import os
@@ -20,10 +16,13 @@ import tempfile
 from calendar import month_name, month_abbr as _month_abbr
 from pathlib import Path
 from email.utils import parsedate_to_datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+
+from archive_http import TrainsSession, UnsafeURL, is_approved_media_url
+from archive_storage import atomic_json, publish_file, redact, state_lock
 
 try:
     import pypdf
@@ -34,15 +33,7 @@ try:
 except ImportError:
     _PYPDF_AVAILABLE = False
 
-from PyQt5.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QGridLayout,
-    QLabel, QLineEdit, QPushButton, QCheckBox, QFileDialog, QTextEdit,
-    QProgressBar, QComboBox, QMessageBox, QMenu, QSystemTrayIcon,
-    QButtonGroup, QFrame, QScrollArea, QSplitter,
-    QStackedWidget, QToolButton,
-)
-from PyQt5.QtCore import pyqtSignal, QObject, QThread, Qt
+from PyQt5.QtCore import pyqtSignal, QObject, QThread
 
 # ------------------------------------------------------------------------------
 # Base directory — next to the .exe when frozen, next to the script otherwise
@@ -68,6 +59,21 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger(__name__)
+
+
+class _RedactingFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            record.msg = redact(record.getMessage())
+            record.args = ()
+        except Exception:
+            record.msg = "[log message redacted]"
+            record.args = ()
+        return True
+
+
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_RedactingFilter())
 
 # ------------------------------------------------------------------------------
 # Constants
@@ -191,6 +197,21 @@ def _extract_anchor_links(html: str, base_url: str) -> list[tuple[str, str]]:
     ]
 
 
+def _is_trains_https_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return (
+            parts.scheme.lower() == "https"
+            and parts.hostname is not None
+            and parts.hostname.lower().rstrip(".") in {"trains.com", "www.trains.com"}
+            and parts.port in (None, 443)
+            and parts.username is None
+            and parts.password is None
+        )
+    except ValueError:
+        return False
+
+
 def _extract_track_plan_listing(
     html: str,
     base_url: str = TRACK_PLAN_DATABASE_URL,
@@ -276,6 +297,7 @@ def _download_track_plan_pdf(
     try:
         response = session.get(
             pdf_url,
+            media=True,
             stream=True,
             timeout=DOWNLOAD_TIMEOUT,
         )
@@ -297,15 +319,16 @@ def _download_track_plan_pdf(
         if not _verify_pdf(temporary_path):
             return False, f"Downloaded file is not a valid PDF: {filename}"
 
-        destination = _unique_path(os.path.join(destination_dir, filename))
-        os.replace(temporary_path, destination)
+        destination = publish_file(
+            temporary_path, os.path.join(destination_dir, filename)
+        )
         temporary_path = None
         return True, destination
     except Exception as exc:
         status_code = getattr(getattr(exc, "response", None), "status_code", None)
         if status_code in (401, 403):
             return False, f"Access denied (HTTP {status_code}) while downloading PDF"
-        return False, f"PDF download failed: {exc}"
+        return False, redact(f"PDF download failed: {exc}")
     finally:
         if response is not None:
             response.close()
@@ -340,10 +363,24 @@ def cancel_pending_futures(pending: dict) -> int:
 # Cookie utilities
 # ------------------------------------------------------------------------------
 
-def save_cookies_json(cookies: list, path: str) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(cookies, f, indent=2)
-    logger.info(f"Saved {len(cookies)} cookies to {path}")
+def _report_state_write_failure(label: str, path: str, error: Exception, log_fn=None) -> None:
+    message = (
+        f"[error] Could not save {label} to {redact(path)}: {redact(error)}. "
+        "Check folder permissions and free disk space; the previous state was preserved."
+    )
+    logger.error(message)
+    if log_fn:
+        log_fn(message)
+
+
+def save_cookies_json(cookies: list, path: str, log_fn=None) -> bool:
+    try:
+        atomic_json(path, cookies)
+    except Exception as error:
+        _report_state_write_failure("saved session cookies", path, error, log_fn)
+        return False
+    logger.info("Saved %s cookies to %s", len(cookies), redact(path))
+    return True
 
 
 def load_cookies_json(path: str) -> list:
@@ -354,7 +391,7 @@ def load_cookies_json(path: str) -> list:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:
-        logger.warning(f"Could not load JSON cookies from {path}: {e}")
+        logger.warning("Could not load JSON cookies from %s: %s", redact(path), redact(e))
         return []
 
 
@@ -363,7 +400,7 @@ def load_cookies(path: str) -> list:
     if path.endswith(".pkl") or path.endswith(".pickle"):
         logger.warning(
             f"Pickle cookie files are not supported for security reasons. "
-            f"Export your cookies as JSON instead: {path}"
+            f"Export your cookies as JSON instead: {redact(path)}"
         )
         return []
     return load_cookies_json(path)
@@ -374,7 +411,7 @@ def load_cookies(path: str) -> list:
 # ------------------------------------------------------------------------------
 
 def load_progress() -> dict:
-    empty = {"completed": [], "completed_scoped": [], "failed": []}
+    empty = {"completed": [], "completed_scoped": [], "unavailable_scoped": [], "failed": []}
     if os.path.exists(PROGRESS_FILE):
         try:
             with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
@@ -488,12 +525,13 @@ def _clear_stale_progress_completion(
     )
 
 
-def save_progress(progress: dict) -> None:
+def save_progress(progress: dict, log_fn=None) -> bool:
     try:
-        with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
-            json.dump(progress, f, indent=2)
+        atomic_json(PROGRESS_FILE, progress)
     except Exception as e:
-        logger.error(f"Failed to save progress: {e}")
+        _report_state_write_failure("download progress", PROGRESS_FILE, e, log_fn)
+        return False
+    return True
 
 
 def load_special_issues() -> set:
@@ -507,12 +545,13 @@ def load_special_issues() -> set:
     return set()
 
 
-def save_special_issues(urls: set) -> None:
+def save_special_issues(urls: set, log_fn=None) -> bool:
     try:
-        with open(SPECIAL_ISSUES_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(urls), f, indent=2)
+        atomic_json(SPECIAL_ISSUES_FILE, sorted(urls))
     except Exception as e:
-        logger.error(f"Failed to save special issues: {e}")
+        _report_state_write_failure("special issue progress", SPECIAL_ISSUES_FILE, e, log_fn)
+        return False
+    return True
 
 
 def load_settings(path: str = SETTINGS_FILE) -> dict:
@@ -526,26 +565,22 @@ def load_settings(path: str = SETTINGS_FILE) -> dict:
         return {}
 
 
-def save_settings(data: dict, path: str = SETTINGS_FILE) -> None:
+def save_settings(data: dict, path: str = SETTINGS_FILE, log_fn=None) -> bool:
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        atomic_json(path, data)
     except Exception as e:
-        logger.error(f"Failed to save settings: {e}")
+        _report_state_write_failure("settings", path, e, log_fn)
+        return False
+    return True
 
 
 def _verify_pdf(path: str) -> bool:
-    """Return True if the PDF at path appears valid (size + parseable)."""
-    try:
-        if os.path.getsize(path) < 512:
-            return False
-    except OSError:
-        return False
+    """Return True if the PDF at path is parseable without buffering the file."""
     if not _PYPDF_AVAILABLE:
-        return True
+        raise RuntimeError("PDF verification requires pypdf. Reinstall the app or its dependencies.")
     try:
         with open(path, "rb") as f:
-            reader = pypdf.PdfReader(io.BytesIO(f.read()))
+            reader = pypdf.PdfReader(f, strict=False)
             return len(reader.pages) > 0
     except Exception:
         return False
@@ -573,26 +608,22 @@ def rename_and_move(src_path: str, dest_dir: str, hint_prefix: str | None,
         new_stem, year, mname = parsed
         target_dir = dest_dir if flat else os.path.join(dest_dir, year)
         os.makedirs(target_dir, exist_ok=True)
-        dest = _unique_path(os.path.join(target_dir, new_stem + ".pdf"))
+        dest = os.path.join(target_dir, new_stem + ".pdf")
     elif issue_slug:
         safe_slug = issue_slug or os.path.splitext(os.path.basename(src_path))[0]
         os.makedirs(dest_dir, exist_ok=True)
-        dest = _unique_path(os.path.join(dest_dir, safe_slug + ".pdf"))
+        dest = os.path.join(dest_dir, safe_slug + ".pdf")
         mname = year = None
     else:
         mname = year = None
         os.makedirs(dest_dir, exist_ok=True)
-        dest = _unique_path(os.path.join(dest_dir, os.path.basename(src_path)))
+        dest = os.path.join(dest_dir, os.path.basename(src_path))
 
-    shutil.move(src_path, dest)
+    dest = publish_file(src_path, dest)
     _stamp_issue_metadata(dest, hint_prefix, issue_url, mname, year, log_fn)
 
     if not _verify_pdf(dest):
-        log_fn(f"  [corrupt] {os.path.basename(dest)} — restoring source")
-        try:
-            shutil.move(dest, src_path)
-        except OSError:
-            pass
+        log_fn(f"  [corrupt] {os.path.basename(dest)} — preserved for inspection")
         return False, "corrupt"
 
     log_fn(f"  → {dest}")
@@ -602,34 +633,54 @@ def rename_and_move(src_path: str, dest_dir: str, hint_prefix: str | None,
 def fetch_pdf(url: str, dest_dir: str, hint_prefix: str | None,
               cookies: dict, flat: bool,
               download_dir: str, log_fn,
-              issue_url: str | None = None) -> tuple[bool, str]:
+              issue_url: str | None = None,
+              stop_requested=None) -> tuple[bool, str]:
     """
     Stream-download a PDF from a direct URL, save to download_dir,
     then rename/move/verify into dest_dir.
     Includes a short rate-limiting delay before the request.
     """
     import requests as _req
-    from urllib.parse import urlparse
-
-    time.sleep(0.5 + random.uniform(0, 1.0))  # rate limiting
+    response = None
+    fd = None
+    if stop_requested and stop_requested():
+        return False, "cancelled"
+    deadline = time.monotonic() + 0.5 + random.uniform(0, 1.0)
+    while time.monotonic() < deadline:
+        if stop_requested and stop_requested():
+            return False, "cancelled"
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
     headers = {
         "User-Agent": HTTP_USER_AGENT,
     }
     tmp_path = None
     try:
-        r = _req.get(url, cookies=cookies, headers=headers,
-                     stream=True, timeout=DOWNLOAD_TIMEOUT)
-        r.raise_for_status()
+        response = TrainsSession(cookies).get(
+            url, media=True, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT
+        )
+        response.raise_for_status()
 
-        raw_name = os.path.basename(urlparse(url).path) or "download.pdf"
+        raw_name = os.path.basename(urlsplit(url).path) or "download.pdf"
         if not raw_name.lower().endswith(".pdf"):
             raw_name += ".pdf"
 
-        tmp_path = os.path.join(download_dir, raw_name)
-        with open(tmp_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=65536):
-                f.write(chunk)
+        os.makedirs(download_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".trains-transfer-", suffix=".part", dir=download_dir)
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            for chunk in response.iter_content(chunk_size=65536):
+                if stop_requested and stop_requested():
+                    return False, "cancelled"
+                if chunk:
+                    f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+
+        if stop_requested and stop_requested():
+            return False, "cancelled"
+        if not _verify_pdf(tmp_path):
+            return False, f"Downloaded file is not a valid PDF: {raw_name}"
 
         ok, result = rename_and_move(
             tmp_path, dest_dir, hint_prefix, flat, log_fn, issue_url=issue_url
@@ -639,12 +690,23 @@ def fetch_pdf(url: str, dest_dir: str, hint_prefix: str | None,
         return ok, result
 
     except Exception as e:
+        return False, redact(f"HTTP download failed: {e}")
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-        return False, f"HTTP download failed: {e}"
 
 
 def detect_download_mode(driver) -> tuple[str, str | None]:
@@ -661,11 +723,11 @@ def detect_download_mode(driver) -> tuple[str, str | None]:
 
     for el in driver.find_elements(By.CSS_SELECTOR, "a.ci-btn--secondary[href]"):
         href = (el.get_attribute("href") or "").strip()
-        if href:
+        if href and is_approved_media_url(href):
             return "mode1", href
     for el in driver.find_elements(By.XPATH, "//a[normalize-space(.)='Download' and @href]"):
         href = (el.get_attribute("href") or "").strip()
-        if href:
+        if href and is_approved_media_url(href):
             return "mode1", href
 
     if _is_membership_gated(driver):
@@ -723,18 +785,34 @@ def _handle_result(ok: bool, result: str, issue_url: str,
     """Update progress tracking after a download attempt."""
     progress.setdefault("completed", [])
     progress.setdefault("completed_scoped", [])
+    progress.setdefault("unavailable_scoped", [])
     progress.setdefault("failed", [])
+    unavailable_key = progress_key_value
     if ok:
         completed_set.add(issue_url)
         _record_progress_completion(progress, issue_url, progress_key_value)
-        save_progress(progress)
+        if unavailable_key:
+            progress["unavailable_scoped"] = [
+                key for key in progress["unavailable_scoped"] if key != unavailable_key
+            ]
+        progress["failed"] = [
+            entry for entry in progress["failed"]
+            if (entry.get("url") if isinstance(entry, dict) else entry) != issue_url
+        ]
+        save_progress(progress, log_fn=log_fn)
     elif "read-only" in result or "No PDF download available" in result:
         log_fn(f"  [no pdf] {result}")
         _clear_progress_completion(
             progress, issue_url, progress_key_value,
             completed_set=completed_set,
         )
-        save_progress(progress)
+        if unavailable_key and unavailable_key not in progress["unavailable_scoped"]:
+            progress["unavailable_scoped"].append(unavailable_key)
+        progress["failed"] = [
+            entry for entry in progress["failed"]
+            if (entry.get("url") if isinstance(entry, dict) else entry) != issue_url
+        ]
+        save_progress(progress, log_fn=log_fn)
     else:
         log_fn(f"  FAILED: {result}")
         failed_urls = {
@@ -743,7 +821,11 @@ def _handle_result(ok: bool, result: str, issue_url: str,
         }
         if issue_url not in failed_urls:
             progress["failed"].append({"url": issue_url, "reason": result})
-        save_progress(progress)
+        if unavailable_key:
+            progress["unavailable_scoped"] = [
+                key for key in progress["unavailable_scoped"] if key != unavailable_key
+            ]
+        save_progress(progress, log_fn=log_fn)
 
 
 def _issue_slug_from_url(issue_url: str) -> str:
@@ -756,16 +838,30 @@ def _issue_identity(issue_url: str, prefix: str) -> tuple[str, str] | None:
     if not slug:
         return None
     parsed = parse_pdf_filename(slug + ".pdf", hint_prefix=prefix)
+    special = "/special-issues/" in urlsplit(issue_url).path.casefold()
     if parsed:
-        return "issue", parsed[0].casefold()
-    return "slug", slug.casefold()
+        return ("special-issue" if special else "issue"), parsed[0].casefold()
+    return ("special-slug" if special else "slug"), slug.casefold()
 
 
 def _existing_pdf_identity(path: Path, prefix: str) -> tuple[str, str]:
-    parsed = parse_pdf_filename(str(path), hint_prefix=prefix)
+    # Explicit publication evidence beats the caller's hint.
+    normalized = re.sub(r"[^a-z0-9]+", " ", path.stem.casefold())
+    matches = []
+    for candidate, title in PREFIX_TO_TITLE.items():
+        title = "Trains Magazine" if candidate == "TRN" else title
+        normalized_title = re.sub(r"[^a-z0-9]+", " ", title.casefold()).strip()
+        if (re.search(rf"(?<![A-Za-z0-9]){re.escape(candidate)}(?![A-Za-z0-9])", path.stem, re.I)
+                or normalized_title in normalized):
+            matches.append(candidate)
+    if len(set(matches)) > 1:
+        return "ambiguous", path.stem.casefold()
+    explicit = matches[0] if matches else _publication_prefix(str(path))
+    parsed = parse_pdf_filename(str(path), hint_prefix=explicit or prefix)
+    special = any(parent.name.casefold() == "special issues" for parent in path.parents)
     if parsed:
-        return "issue", parsed[0].casefold()
-    return "slug", path.stem.casefold()
+        return ("special-issue" if special else "issue"), parsed[0].casefold()
+    return ("special-slug" if special else "slug"), path.stem.casefold()
 
 
 def _index_existing_downloads(dest_dir: str, prefix: str) -> dict[tuple[str, str], list[Path]]:
@@ -828,17 +924,29 @@ def _existing_issue_paths(
 
 def _repair_existing_issue(issue_url, dest_dir, prefix, flat, existing_index, log_fn):
     paths = _existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index)
+    # Indexes passed by long-running workers may predate a newly completed download.
+    fresh = _index_existing_downloads(dest_dir, prefix)
+    identity = _issue_identity(issue_url, prefix)
+    if identity:
+        paths = list(dict.fromkeys([*paths, *fresh.get(identity, [])]))
+    valid_paths = []
     if paths:
         parsed = parse_pdf_filename(_issue_slug_from_url(issue_url) + ".pdf", prefix)
         _, year, month = parsed or (None, None, None)
         for path in paths:
-            if not flat and any(parent.name.casefold() == "special issues" for parent in path.parents):
+            is_special_path = any(parent.name.casefold() == "special issues" for parent in path.parents)
+            is_special_url = "/special-issues/" in urlsplit(issue_url).path.casefold()
+            if is_special_path != is_special_url:
                 continue
+            if not _verify_pdf(str(path)):
+                log_fn(f"  Existing match is corrupt; preserved and will retry: {path}")
+                continue
+            valid_paths.append(path)
             if _stamp_issue_metadata(
                 str(path), prefix, issue_url, month, year, log_fn, fill_missing=True,
             ):
                 log_fn(f"  Metadata updated: {path}")
-    return bool(paths)
+    return bool(valid_paths)
 
 
 # ------------------------------------------------------------------------------
@@ -848,7 +956,7 @@ _abbr_list = [a for a in _month_abbr if a]
 MONTH_FROM_ABBR = {a.upper(): month_name[i + 1] for i, a in enumerate(_abbr_list)}
 MONTHNUM_FROM_ABBR = {a.upper(): f"{i + 1:02d}" for i, a in enumerate(_abbr_list)}
 MONTH_NUM_FROM_NAME = {month_name[i]: i for i in range(1, 13)}
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.1.0"
 BROWSER_COMMAND_TIMEOUT = 45
 BROWSER_COMMAND_ATTEMPTS = 2
 ALL_MONTHS = list(month_name)[1:]
@@ -1313,6 +1421,20 @@ class OrganizeSummary:
     report: list[str] = field(default_factory=list)
     missing_by_prefix_year: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     scan_complete: bool = True
+    mode: str = "move"
+    source_dir: str = ""
+    dest_dir: str = ""
+    hint_prefix: str | None = None
+    scanned_at: str = ""
+    scanned: int = 0
+    copied: int = 0
+    ambiguous: int = 0
+    duplicates: int = 0
+    cached: int = 0
+    journal_path: str = ""
+    items: list[dict] = field(default_factory=list)
+    inventory: list[dict] = field(default_factory=list)
+    coverage: list[dict] = field(default_factory=list)
 
 
 def _missing_download_selection(summary: OrganizeSummary) -> tuple[str | None, dict[str, list[str]]]:
@@ -1361,227 +1483,46 @@ def _detect_issue_frequency(issues_by_year: dict) -> list | None:
     return sorted(common, key=lambda m: MONTH_NUM_FROM_NAME[m])
 
 
+
+
+# ------------------------------------------------------------------------------
+# Destination library scan / plan / apply
+# ------------------------------------------------------------------------------
+def _pdf_metadata(path: Path) -> dict[str, str]:
+    from archive_library import pdf_metadata
+    return pdf_metadata(sys.modules[__name__], path)
+
+
+def _pdf_sha256(path: Path) -> str:
+    from archive_library import pdf_sha256
+    return pdf_sha256(path)
+
+
+def _identity_for_library_file(path: Path, hint_prefix: str | None = None):
+    from archive_library import identity_for_library_file
+    return identity_for_library_file(sys.modules[__name__], path, hint_prefix)
+
+
+def _library_schedule(prefix: str, years: dict[str, set[str]], year: int):
+    from archive_library import library_schedule
+    return library_schedule(sys.modules[__name__], prefix, years, year)
+
+
 def organize_pdfs(
-    source_dir: str,
-    dest_dir: str,
-    hint_prefix: str | None = None,
-    log_fn=None,
-    progress_fn=None,
-    cancel_event: threading.Event | None = None,
-    status_fn=None,
+    source_dir: str, dest_dir: str, hint_prefix: str | None = None,
+    log_fn=None, progress_fn=None, cancel_event: threading.Event | None = None,
+    status_fn=None, *, mode="move", stamp_metadata=True, force_recheck=False,
+    start_year=None, end_year=None, preview_copy=False, pause_event=None,
 ):
-    """
-    Move and rename PDFs from source_dir into dest_dir/YYYY/ subfolders.
-    Returns an OrganizeSummary describing moves, integrity checks, conflicts,
-    metadata updates, and per-publication completeness.
-    progress_fn, if provided, is called with (current, total) after each file is processed.
-    """
-    def _log(msg):
-        if msg.startswith("[error]"):
-            level = logging.ERROR
-        elif msg.startswith(("[conflict]", "[corrupt]", "[unrecognized]", "[warning]")) or "\nMetadata warning:" in msg or "\nScan: Partial" in msg:
-            level = logging.WARNING
-        else:
-            level = logging.INFO
-        logger.log(level, msg)
-        if log_fn:
-            log_fn(msg)
-
-    def _status(message):
-        if status_fn:
-            status_fn(message.partition("\n")[0])
-
-    def _stage(message):
-        _log(f"[stage] {message}")
-        _status(message)
-
-    summary = OrganizeSummary()
-    _stage(f"Scanning folders for PDFs.\nSource: {source_dir}\nDestination: {dest_dir}")
-
-    def _walk_error(error: OSError) -> None:
-        summary.scan_complete = False
-        _log(
-            f"[error] Could not scan a source folder.\nFolder: {error.filename or source_dir}"
-            f"\nReason: {error}\nAction: Check folder access, then scan again."
-        )
-
-    # Pre-collect all PDF paths so we can report total progress. os.walk
-    # reports inaccessible directories through onerror; keep files already
-    # discovered, but mark the coverage incomplete for the final outcome.
-    all_pdfs = []
-    for root, _, files in os.walk(source_dir, onerror=_walk_error):
-        if cancel_event is not None and cancel_event.is_set():
-            summary.scan_complete = False
-            break
-        for fname in files:
-            if fname.lower().endswith(".pdf"):
-                all_pdfs.append((root, fname))
-    total_pdfs = len(all_pdfs)
-    _stage(f"Organizing {total_pdfs} {'PDF' if total_pdfs == 1 else 'PDFs'}.")
-    if progress_fn:
-        progress_fn(0, total_pdfs)
-
-    issues_by_prefix_year: dict[str, dict[str, set[str]]] = {}
-
-    def _metadata_details(path, mname, year, **issue):
-        warnings = []
-        updated = _stamp_pdf_metadata(path, mname, year, warn_fn=warnings.append, **issue)
-        if updated:
-            summary.metadata_stamped += 1
-        if warnings:
-            return "\n".join(f"Metadata warning: {warning.strip()}" for warning in warnings)
-        if not _PYPDF_AVAILABLE:
-            return "Metadata warning: PDF metadata support is unavailable; metadata was not updated."
-        return "Metadata: Updated." if updated else "Metadata: No update needed."
-
-    def _record_issue(prefix: str, year: str, mname: str | None) -> None:
-        months = issues_by_prefix_year.setdefault(prefix, {}).setdefault(year, set())
-        if mname:
-            months.add(mname)
-
-    def _emit_progress(file_idx: int) -> None:
-        if progress_fn:
-            progress_fn(file_idx + 1, total_pdfs)
-
-    for file_idx, (root, fname) in enumerate(all_pdfs):
-        if cancel_event is not None and cancel_event.is_set():
-            summary.scan_complete = False
-            _log("[warning] Organization stopped. Completed files have been kept; results are partial.")
-            break
-        fpath = os.path.join(root, fname)
-        _status(f"Organizing PDF {file_idx + 1} of {total_pdfs}: {fname}")
-        try:
-            known_publication = _publication_prefix(fpath)
-            publication = hint_prefix or known_publication
-            in_specials = Path(root).name.casefold() == "special issues"
-            named_special = in_specials and not _guess_prefix(Path(fname).stem)
-            parsed = None if named_special else parse_pdf_filename(fpath, publication)
-            if not parsed and not (known_publication or (in_specials and publication)):
-                _log(
-                    f"[unrecognized] {fname}\nFile: {fpath}"
-                    "\nReason: No publication date found in the filename or PDF content."
-                    "\nOutcome: Left in place."
-                    "\nAction: Add the publication and issue date to the filename, then try again."
-                )
-                summary.unrecognized += 1
-                continue
-            if not _verify_pdf(fpath):
-                _log(
-                    f"[corrupt] {fname}\nFile: {fpath}"
-                    "\nOutcome: Left in place; the PDF could not be read."
-                    "\nAction: Check the PDF or obtain a readable copy before trying again."
-                )
-                summary.corrupt += 1
-                continue
-
-            if not parsed:
-                metadata = _metadata_details(
-                    fpath, None, None, prefix=publication, title=_title_from_filename(Path(fname).stem),
-                )
-                _log(f"[unchanged] {fname}\nFile: {fpath}\n{metadata}")
-                summary.already_correct += 1
-                continue
-
-            new_stem, year, mname = parsed
-            prefix = new_stem.split("-", 1)[0].upper()
-            _record_issue(prefix, year, mname)
-
-            year_dir = os.path.join(dest_dir, year)
-            expected_path = os.path.join(year_dir, new_stem + ".pdf")
-            fname_stem = os.path.splitext(fname)[0]
-            actual_dir = os.path.normcase(os.path.abspath(root))
-            expected_dir = os.path.normcase(os.path.abspath(year_dir))
-            is_duplicate_variant = (
-                actual_dir == expected_dir
-                and re.fullmatch(
-                    re.escape(new_stem) + r"-\d+", fname_stem, re.IGNORECASE
-                )
-            )
-            if (
-                is_duplicate_variant
-                or os.path.normcase(os.path.abspath(fpath))
-                == os.path.normcase(os.path.abspath(expected_path))
-            ):
-                conflict = is_duplicate_variant and os.path.exists(expected_path)
-                if conflict:
-                    summary.conflicts += 1
-                metadata = _metadata_details(fpath, mname, year)
-                if conflict:
-                    _log(
-                        f"[conflict] {fname}\nFile: {fpath}\nExisting issue: {expected_path}"
-                        f"\nOutcome: Already in the archive; both files preserved.\n{metadata}"
-                    )
-                else:
-                    _log(f"[unchanged] {fname}\nFile: {fpath}\n{metadata}")
-                summary.already_correct += 1
-                continue
-            os.makedirs(year_dir, exist_ok=True)
-            has_conflict = os.path.exists(expected_path)
-            dest_path = _unique_path(expected_path)
-            if has_conflict:
-                summary.conflicts += 1
-            shutil.move(fpath, dest_path)
-            metadata = _metadata_details(dest_path, mname, year)
-            if has_conflict:
-                _log(
-                    f"[conflict] {os.path.basename(dest_path)}\nSource: {fpath}"
-                    f"\nDestination: {dest_path}\nExisting issue: {expected_path}"
-                    f"\nOutcome: Moved with an alternate filename; both files preserved.\n{metadata}"
-                )
-            else:
-                _log(f"[moved] {os.path.basename(dest_path)}\nSource: {fpath}\nDestination: {dest_path}\n{metadata}")
-            summary.moved += 1
-        except Exception as error:
-            summary.scan_complete = False
-            _log(
-                f"[error] Could not process {fname}\nFile: {fpath}\nReason: {error}"
-                "\nAction: Review the file and folder access before trying again."
-            )
-        finally:
-            _emit_progress(file_idx)
-
-    if cancel_event is not None and cancel_event.is_set():
-        summary.scan_complete = False
-
-    _stage("Checking issue coverage." if summary.scan_complete else "Checking issue coverage from partial results.")
-    # Determine expected months independently for each observed publication.
-    today = datetime.date.today()
-    for prefix in sorted(issues_by_prefix_year):
-        years = issues_by_prefix_year[prefix]
-        expected_months = _detect_issue_frequency(years)
-        if expected_months is None and prefix in PREFIX_ISSUE_MONTHS:
-            expected_months = PREFIX_ISSUE_MONTHS[prefix]
-        if expected_months is None and prefix in SEASONAL_PREFIXES:
-            for year in sorted(years):
-                summary.missing_by_prefix_year.setdefault(prefix, {})[year] = []
-                summary.report.append(
-                    f"{prefix} {year}: schedule unknown/seasonal; completeness not inferred"
-                )
-                _log(
-                    f"[coverage] {PREFIX_TO_TITLE.get(prefix, prefix)} · {year}: schedule unknown."
-                    "\nCompleteness is not inferred for this publication."
-                    + ("\nScan: Partial; remaining files were not checked." if not summary.scan_complete else "")
-                )
-            continue
-        if expected_months is None:
-            expected_months = ALL_MONTHS
-        for year in sorted(years):
-            yr_int = int(year)
-            missing = [
-                m for m in expected_months
-                if m not in years[year]
-                and datetime.date(yr_int, MONTH_NUM_FROM_NAME[m], 1) <= today
-            ]
-            summary.missing_by_prefix_year.setdefault(prefix, {})[year] = missing
-            state = "complete" if not missing else f"missing {missing}"
-            summary.report.append(f"{prefix} {year}: {state}")
-            coverage = f"{len(missing)} missing {'issue' if len(missing) == 1 else 'issues'}" if missing else "no gaps found"
-            _log(
-                f"[coverage] {PREFIX_TO_TITLE.get(prefix, prefix)} · {year}: {coverage}."
-                + (f"\nMissing: {', '.join(missing)}" if missing else "")
-                + ("\nScan: Partial; coverage reflects only processed files." if not summary.scan_complete else "")
-            )
-    return summary
+    """Compatibility entry point for organizer callers."""
+    from archive_library import organize_pdfs as _organize
+    return _organize(
+        sys.modules[__name__], source_dir, dest_dir, hint_prefix, log_fn,
+        progress_fn, cancel_event, status_fn, mode=mode,
+        stamp_metadata=stamp_metadata, force_recheck=force_recheck,
+        start_year=start_year, end_year=end_year, preview_copy=preview_copy,
+        pause_event=pause_event,
+    )
 
 
 # ------------------------------------------------------------------------------
@@ -1595,15 +1536,25 @@ class MagazineDownloader:
 
     def __init__(self, download_dir: str, headless: bool = False, log_fn=None,
                  stop_requested=None):
-        self.download_dir = os.path.abspath(download_dir)
-        os.makedirs(self.download_dir, exist_ok=True)
+        self.download_root = os.path.abspath(download_dir)
+        os.makedirs(self.download_root, exist_ok=True)
+        self._owned_staging = tempfile.mkdtemp(prefix="trains-browser-")
+        self.download_dir = self._owned_staging
+        try:
+            os.chmod(self.download_dir, 0o700)
+        except OSError:
+            pass
         self.log_fn = log_fn
         self.headless = headless
         self._stop_requested = stop_requested
         self._session_cookies: list[dict] = []
         self._driver = None
 
-        self._driver = self._create_driver()
+        try:
+            self._driver = self._create_driver()
+        except Exception:
+            shutil.rmtree(self.download_dir, ignore_errors=True)
+            raise
         self._log("Browser started.")
 
     def _create_driver(self):
@@ -1667,6 +1618,7 @@ class MagazineDownloader:
             set_timeout(BROWSER_COMMAND_TIMEOUT)
 
     def _log(self, msg: str):
+        msg = redact(msg)
         logger.info(msg)
         if self.log_fn:
             self.log_fn(msg)
@@ -1769,6 +1721,10 @@ class MagazineDownloader:
                 self._log("Browser closed.")
         except Exception:
             pass
+        staging = getattr(self, "_owned_staging", None)
+        self._owned_staging = None
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
 
     # -- Cookies ------------------------------------------------------------
     def _restore_cookies(self, cookies: list[dict]) -> int:
@@ -1796,10 +1752,10 @@ class MagazineDownloader:
         added = self._restore_cookies(self._session_cookies)
         self._log(f"Added {added}/{len(cookies)} cookies.")
 
-    def save_cookies(self, path: str):
+    def save_cookies(self, path: str, log_fn=None):
         cookies = self._driver.get_cookies()
         self._session_cookies = [dict(c) for c in cookies]
-        save_cookies_json(cookies, path)
+        return save_cookies_json(cookies, path, log_fn=log_fn or self._log)
 
     def _remember_current_cookies(self) -> None:
         """Snapshot cookies so a later browser restart can retain login state."""
@@ -1810,8 +1766,8 @@ class MagazineDownloader:
         except Exception:
             pass
 
-    def _cookie_dict(self) -> dict[str, str]:
-        """Return the current session cookies in the shape requests expects."""
+    def _cookie_dict(self) -> list[dict]:
+        """Return a scoped copy of current cookies for policy-aware HTTP use."""
         try:
             cookies = list(self._driver.get_cookies() or [])
         except Exception:
@@ -1820,13 +1776,7 @@ class MagazineDownloader:
             self._session_cookies = [dict(c) for c in cookies]
         else:
             cookies = list(getattr(self, "_session_cookies", []) or [])
-        return {
-            str(cookie["name"]): str(cookie["value"])
-            for cookie in cookies
-            if isinstance(cookie, dict)
-            and cookie.get("name") is not None
-            and cookie.get("value") is not None
-        }
+        return [dict(cookie) for cookie in cookies if isinstance(cookie, dict)]
 
     @staticmethod
     def _is_browser_blocked_page(driver) -> bool:
@@ -1864,17 +1814,22 @@ class MagazineDownloader:
         """Fetch page HTML using the current authenticated session cookies."""
         import requests as _req
 
-        response = _req.get(
+        response = TrainsSession(self._cookie_dict()).get(
             url,
-            cookies=self._cookie_dict(),
             headers={
                 "User-Agent": HTTP_USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml",
             },
             timeout=BROWSER_COMMAND_TIMEOUT,
         )
-        response.raise_for_status()
-        final_url = str(getattr(response, "url", url) or url)
+        try:
+            response.raise_for_status()
+            final_url = str(getattr(response, "url", url) or url)
+            html = response.text
+        finally:
+            close = getattr(response, "close", None)
+            if close:
+                close()
         if expected_scope and not _canonical_url(final_url).startswith(
             _canonical_url(expected_scope)
         ):
@@ -1882,7 +1837,7 @@ class MagazineDownloader:
                 f"HTTP archive request redirected outside the requested route: "
                 f"{url} → {final_url}"
             )
-        return response.text, final_url
+        return html, final_url
 
     @staticmethod
     def _detect_download_mode_from_html(
@@ -1893,7 +1848,8 @@ class MagazineDownloader:
         links = _extract_anchor_links(html, base_url)
         for href, text in links:
             path = urlsplit(href).path.lower()
-            if text.strip().lower() == "download" and path.endswith(".pdf"):
+            if text.strip().lower() == "download" and path.endswith(".pdf") \
+                    and is_approved_media_url(href):
                 return "mode1", href
 
         lowered = (html or "").lower()
@@ -2062,6 +2018,8 @@ class MagazineDownloader:
             if seconds > 0:
                 time.sleep(seconds)
             return True
+        if seconds >= 10 and getattr(self, "stage", None):
+            self.stage(f"Cooldown · waiting {seconds:.0f} seconds before retrying")
         deadline = time.monotonic() + seconds
         while True:
             if stop_requested():
@@ -2197,15 +2155,22 @@ class MagazineDownloader:
 
     def collect_all_issue_links(self, archive_url: str, max_pages: int = 110,
                                 hint_prefix: str | None = None,
-                                allow_empty: bool = False) -> list[str]:
+                                allow_empty: bool = False,
+                                start_page: int = 1) -> list[str]:
         """
         New trains.com pagination: page 1 = archive_url, page N = archive_url + 'page/N/'
         """
         all_links: list = []
+        self.next_archive_page = None
         is_special_archive = "/special-issues/" in self._canonical_url(archive_url)
-        for page_num in range(1, max_pages + 1):
+        start_page = max(1, int(start_page))
+        last_page = start_page + max(0, int(max_pages)) - 1
+        reached_end = True
+        for page_num in range(start_page, last_page + 1):
             if not self._wait_for_archive_delay(0):
                 break
+            if getattr(self, "stage", None):
+                self.stage(f"Discovering issues · archive page {page_num}")
             url = archive_url if page_num == 1 else f"{archive_url}page/{page_num}/"
             try:
                 page_links = self.get_page_issue_links(
@@ -2253,13 +2218,22 @@ class MagazineDownloader:
                         )
                 else:
                     self._log(f"  No more issues after page {page_num - 1} -- done.")
+                reached_end = False
                 break
             all_links.extend(new)
             self._log(f"  Page {page_num}: {len(new)} issues ({len(all_links)} total)")
             if not self._wait_for_archive_delay(
                 ARCHIVE_REQUEST_DELAY + random.uniform(0, 0.5)
             ):
+                reached_end = False
                 break
+
+        if reached_end and all_links and last_page >= start_page:
+            self.next_archive_page = last_page + 1
+            self._log(
+                f"Archive scan reached the {last_page}-page limit; results are partial. "
+                f"Continue from page {self.next_archive_page}."
+            )
 
         return all_links
 
@@ -2342,9 +2316,8 @@ class MagazineDownloader:
                     pdf_url = href
                     break
         if pdf_url:
-            cookies = {c["name"]: c["value"] for c in self._driver.get_cookies()}
             return self._fetch_pdf(
-                pdf_url, dest_dir, hint_prefix, cookies, flat=flat,
+                pdf_url, dest_dir, hint_prefix, self._cookie_dict(), flat=flat,
                 issue_url=issue_url,
             )
 
@@ -2364,6 +2337,14 @@ class MagazineDownloader:
         # ---- Mode 3: no download available (read-only) ----------------------
         return False, f"No PDF download available for {issue_url} (read-only issue)"
 
+    def _begin_browser_transfer(self):
+        # A timed-out download may finish during the next issue. Never adopt its file.
+        directory = tempfile.mkdtemp(prefix="issue-", dir=self._owned_staging)
+        self._driver.execute_cdp_cmd("Browser.setDownloadBehavior", {
+            "behavior": "allow", "downloadPath": directory,
+        })
+        return directory
+
     def _flipbook_download(self, issue_url: str, dest_dir: str,
                            hint_prefix: str | None, flat: bool = False) -> tuple[bool, str]:
         """
@@ -2377,9 +2358,11 @@ class MagazineDownloader:
         if _is_membership_gated(self._driver):
             return False, _gated_issue_message(issue_url)
 
+        transfer_dir = self._begin_browser_transfer()
+
         def pdf_files():
             return {
-                f for f in os.listdir(self.download_dir)
+                f for f in os.listdir(transfer_dir)
                 if f.lower().endswith(".pdf") and not f.endswith(".crdownload")
             }
 
@@ -2387,19 +2370,36 @@ class MagazineDownloader:
 
         from selenium.webdriver.common.action_chains import ActionChains
 
+        def stopped():
+            return bool(self._stop_requested and self._stop_requested())
+
+        def wait_or_stop(seconds: float) -> bool:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if stopped():
+                    return False
+                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+            return not stopped()
+
         def _try_click(el):
             """Scroll into view and try ActionChains click, fall back to JS click."""
+            if stopped():
+                return False
             self._driver.execute_script(
                 "arguments[0].scrollIntoView({block:'center'});", el
             )
-            time.sleep(0.5)
+            if not wait_or_stop(0.5):
+                return False
             try:
                 ActionChains(self._driver).move_to_element(el).click().perform()
             except Exception:
+                if stopped():
+                    return False
                 try:
                     self._driver.execute_script("arguments[0].click();", el)
                 except Exception:
                     pass
+            return not stopped()
 
         def _find_reader_trigger():
             """Return the preview image (or its flipbook parent div) to click."""
@@ -2458,15 +2458,22 @@ class MagazineDownloader:
         # Retry up to 5 times (some pages load the flipbook slowly or need a second click).
         btn_el = None
         for attempt in range(5):
+            if stopped():
+                return False, "cancelled"
             trigger = _find_reader_trigger()
-            if trigger:
-                _try_click(trigger)
+            if trigger and not _try_click(trigger):
+                return False, "cancelled"
             # Wait up to 12s per attempt for the download button to appear
-            try:
-                btn_el = WebDriverWait(self._driver, 12).until(_find_download_control)
-                break  # found it
-            except Exception:
-                pass  # not yet — try clicking again
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline and not stopped():
+                btn_el = _find_download_control(self._driver)
+                if btn_el:
+                    break
+                time.sleep(0.2)
+            if stopped():
+                return False, "cancelled"
+            if btn_el:
+                break
 
         if btn_el is None:
             return False, (
@@ -2475,7 +2482,8 @@ class MagazineDownloader:
             )
 
         # Give the reader a brief moment after the button appears
-        time.sleep(1)
+        if not wait_or_stop(1):
+            return False, "cancelled"
 
         # Step 3: JS-click the download button — record handles first so we can
         # identify any newly opened tab by set-difference rather than index.
@@ -2485,7 +2493,8 @@ class MagazineDownloader:
         self._log(f"  Clicked flipbook download button")
 
         # Step 4: check if a new tab opened containing the PDF URL
-        time.sleep(2)
+        if not wait_or_stop(2):
+            return False, "cancelled"
         handles_after = set(self._driver.window_handles)
         new_handles = handles_after - handles_before
         if new_handles:
@@ -2494,7 +2503,7 @@ class MagazineDownloader:
                 self._driver.switch_to.window(new_handle)
                 new_url = self._driver.current_url
                 if ".pdf" in new_url.lower():
-                    cookies = {c["name"]: c["value"] for c in self._driver.get_cookies()}
+                    cookies = self._cookie_dict()
                     self._driver.close()
                     self._driver.switch_to.window(original_handle)
                     return self._fetch_pdf(
@@ -2511,18 +2520,24 @@ class MagazineDownloader:
                     pass
 
         # Step 5: wait for a completed .pdf file in the download directory (90s)
-        deadline = time.time() + 90
-        while time.time() < deadline:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if stopped():
+                return False, "cancelled"
             after = pdf_files()
             new_files = after - before
             if new_files:
-                new_path = os.path.join(self.download_dir, next(iter(new_files)))
-                time.sleep(1)  # ensure file is fully written
+                if len(new_files) != 1:
+                    return False, "Multiple browser downloads appeared. Retry this issue."
+                new_path = os.path.join(transfer_dir, next(iter(new_files)))
+                if not wait_or_stop(1):
+                    return False, "cancelled"
                 return self._rename_and_move(
                     new_path, dest_dir, hint_prefix, flat=flat,
                     issue_url=issue_url,
                 )
-            time.sleep(1.5)
+            if not wait_or_stop(1.5):
+                return False, "cancelled"
 
         return False, (
             "Flipbook download timed out (no file appeared within 90s): "
@@ -2530,10 +2545,11 @@ class MagazineDownloader:
         )
 
     def _fetch_pdf(self, url: str, dest_dir: str, hint_prefix: str | None,
-                   cookies: dict, flat: bool = False,
+                   cookies: list[dict], flat: bool = False,
                    issue_url: str | None = None) -> tuple[bool, str]:
         return fetch_pdf(url, dest_dir, hint_prefix, cookies, flat,
-                         self.download_dir, self._log, issue_url=issue_url)
+                         self.download_dir, self._log, issue_url=issue_url,
+                         stop_requested=self._stop_requested)
 
     def _rename_and_move(self, src_path: str, dest_dir: str, hint_prefix: str | None,
                          flat: bool = False,
@@ -2565,10 +2581,46 @@ class WorkerSignals(QObject):
     error             = pyqtSignal(str)
 
 
+def _empty_job_result(catalog_only=False):
+    return {"counts": {key: 0 for key in ("saved", "existing", "unavailable", "failed", "unresolved", "available", "cancelled")},
+            "items": [], "catalog_only": bool(catalog_only), "incomplete": False,
+            "last_complete_scan": None, "next_pages": {}}
+
+
+def _job_title(url):
+    slug = _issue_slug_from_url(url)
+    return re.sub(r"[-_]+", " ", slug).strip().title() or url
+
+
+def _job_status(detail):
+    text = str(detail or "").lower()
+    if ("read-only" in text or "no pdf download available" in text
+            or "unavailable" in text or "membership" in text or "gated" in text):
+        return "unavailable"
+    return "failed"
+
+
+def _selection_url(url):
+    """Match rediscovered links without keeping signed query strings in run reports."""
+    if not url or not (urlsplit(url).query or urlsplit(url).fragment):
+        return url
+    import hashlib
+    return url.split("?")[0].split("#")[0] + "/~" + hashlib.sha256(url.encode()).hexdigest()
+
+
+def _append_job_item(result, url, status, title=None, path=None, detail="", publication=None, special=False):
+    result["items"].append({"url": _selection_url(url), "title": redact(title or _job_title(url)), "status": status,
+        "path": path, "detail": str(detail or ""), "publication": publication, "special": bool(special)})
+    result["counts"][status] += 1
+
+
 class DownloadWorker(QThread):
     def __init__(self, magazines: list, base_dir: str, headless: bool,
                  test_mode: bool, cookies_path: str | None, newest_first: bool,
-                 include_specials: bool = True):
+                 include_specials: bool = True, *, catalog_only: bool = False,
+                 selected_urls: list[str] | None = None, start_year: int | None = None,
+                 end_year: int | None = None, recent_only: bool = False,
+                 new_only: bool = False, max_pages: int = 110):
         super().__init__()
         self.magazines       = magazines
         self.base_dir        = base_dir
@@ -2577,16 +2629,53 @@ class DownloadWorker(QThread):
         self.cookies_path    = cookies_path
         self.newest_first    = newest_first
         self.include_specials = include_specials
+        self.catalog_only = bool(catalog_only)
+        self.selected_urls = None if selected_urls is None else set(selected_urls)
+        self.start_year, self.end_year = start_year, end_year
+        self.recent_only, self.new_only = bool(recent_only), bool(new_only)
+        self.max_pages = max(1, int(max_pages))
         self.signals         = WorkerSignals()
-        self._stop           = False
+        self._stop_event = threading.Event()
+        self._pause_condition = threading.Condition()
+        self._paused = False
         self._start_time: float = 0.0
         self.outcome         = OUTCOME_IDLE
         self._pending_futures: dict = {}
         self._had_failures   = False
+        self.result = _empty_job_result(self.catalog_only)
 
     def stop(self):
-        self._stop = True
+        self._stop_event.set()
+        with self._pause_condition: self._pause_condition.notify_all()
         cancel_pending_futures(self._pending_futures)
+
+    def pause(self):
+        with self._pause_condition: self._paused = True
+
+    def resume(self):
+        with self._pause_condition:
+            self._paused = False
+            self._pause_condition.notify_all()
+
+    def _checkpoint(self):
+        with self._pause_condition:
+            while self._paused and not self._stop_event.is_set(): self._pause_condition.wait(.1)
+        return not self._stop_event.is_set()
+
+    def _cooldown(self, seconds: float) -> bool:
+        deadline = time.monotonic() + max(0, seconds)
+        while not self._stop and time.monotonic() < deadline:
+            if not self._checkpoint():
+                return False
+            self._stop_event.wait(min(.1, max(0, deadline - time.monotonic())))
+        return not self._stop
+
+    @property
+    def _stop(self): return self._stop_event.is_set()
+
+    @_stop.setter
+    def _stop(self, value):
+        if value: self._stop_event.set()
 
     def _log(self, msg: str):
         logger.info(msg)
@@ -2616,13 +2705,17 @@ class DownloadWorker(QThread):
         self.outcome = OUTCOME_RUNNING
         self._had_failures = False
         try:
+            if self.selected_urls == set():
+                self.outcome = OUTCOME_NO_RESULTS
+                return
             self._log("Starting browser…")
             downloader = MagazineDownloader(
                 download_dir=self.base_dir,
                 headless=self.headless,
                 log_fn=self.signals.log.emit,
-                stop_requested=lambda: self._stop,
+                stop_requested=lambda: not self._checkpoint(),
             )
+            downloader.stage = self.signals.status_msg.emit
 
             # -- Authentication ---------------------------------------------
             logged_in = False
@@ -2636,7 +2729,7 @@ class DownloadWorker(QThread):
                     else:
                         self._log("Saved cookies did not authenticate — need to log in manually.")
 
-            if not logged_in:
+            if not self.catalog_only and not logged_in:
                 if self.headless:
                     self.outcome = OUTCOME_FAILED
                     self.signals.error.emit(
@@ -2676,10 +2769,11 @@ class DownloadWorker(QThread):
                 prefix      = info["prefix"]
                 # Final organized location for this magazine
                 dest_dir = os.path.join(self.base_dir, prefix)
-                os.makedirs(dest_dir, exist_ok=True)
+                if not self.catalog_only:
+                    os.makedirs(dest_dir, exist_ok=True)
 
                 self._log(f"\n-- {mag_name} --")
-                max_pages = 3 if self.test_mode else 110
+                max_pages = min(self.max_pages, 3 if self.test_mode else self.max_pages)
                 try:
                     links = downloader.collect_all_issue_links(
                         archive_url, max_pages=max_pages, hint_prefix=prefix
@@ -2690,6 +2784,9 @@ class DownloadWorker(QThread):
                     self._log(
                         f"  Archive scan incomplete for {mag_name}: {exc}"
                     )
+                next_page = getattr(downloader, "next_archive_page", None)
+                if next_page:
+                    self.result["next_pages"][archive_url] = int(next_page)
                 if not self.newest_first:   # list is already newest-first from the archive
                     links = list(reversed(links))
                 all_tasks.extend([(link, dest_dir, prefix, False, mag_name) for link in links])
@@ -2711,11 +2808,66 @@ class DownloadWorker(QThread):
                         self._log(
                             f"  Special-issue scan incomplete for {mag_name}: {exc}"
                         )
+                    next_page = getattr(downloader, "next_archive_page", None)
+                    if next_page:
+                        self.result["next_pages"][specials_url] = int(next_page)
                     if not self.newest_first:
                         special_links = list(reversed(special_links))
                     if special_links:
                         self._log(f"  Found {len(special_links)} special issue(s).")
                     all_tasks.extend([(link, special_dir, prefix, True, mag_name) for link in special_links])
+
+            scoped_tasks = []
+            for task in all_tasks:
+                url, dest_dir, prefix, flat, mag_name = task
+                if self.selected_urls is not None and _selection_url(url) not in self.selected_urls:
+                    continue
+                parsed = parse_pdf_filename(_issue_slug_from_url(url) + ".pdf", hint_prefix=prefix)
+                if parsed and parsed[1]:
+                    year = int(parsed[1])
+                    if self.start_year is not None and year < self.start_year: continue
+                    if self.end_year is not None and year > self.end_year: continue
+                scoped_tasks.append(task)
+            if self.recent_only and self.selected_urls is None:
+                by_mag = {}
+                for task in scoped_tasks:
+                    parsed = parse_pdf_filename(_issue_slug_from_url(task[0]) + ".pdf", hint_prefix=task[2])
+                    if parsed and parsed[1] and parsed[2]:
+                        date = (int(parsed[1]), MONTH_NUM_FROM_NAME.get(parsed[2], 0))
+                        by_mag.setdefault(task[4], []).append((date, task[0]))
+                recent = {url for items in by_mag.values() for _, url in sorted(items, reverse=True)[:12]}
+                scoped_tasks = [task for task in scoped_tasks if task[0] in recent]
+            all_tasks = scoped_tasks
+
+            if self.new_only and self.selected_urls is None:
+                keep = []
+                for url, dest_dir, prefix, flat, mag_name in all_tasks:
+                    idx = _index_existing_downloads(dest_dir, prefix)
+                    scoped = progress_key(url, dest_dir, flat)
+                    unavailable_before = scoped in set(progress.get("unavailable_scoped", []))
+                    on_disk = issue_already_on_disk(url, dest_dir, prefix, flat, idx)
+                    if on_disk:
+                        paths = _existing_issue_paths(url, dest_dir, prefix, flat, idx)
+                        valid_paths = [str(path) for path in paths if _verify_pdf(str(path))]
+                        _append_job_item(self.result, url, "existing",
+                                         path=valid_paths[0] if valid_paths else None,
+                                         publication=mag_name, special=flat)
+                    elif unavailable_before:
+                        _append_job_item(self.result, url, "unavailable",
+                                         detail="Previously reported unavailable",
+                                         publication=mag_name, special=flat)
+                    else:
+                        keep.append((url, dest_dir, prefix, flat, mag_name))
+                all_tasks = keep
+
+            if self.catalog_only:
+                for url, dest_dir, prefix, flat, mag_name in all_tasks:
+                    exists = issue_already_on_disk(url, dest_dir, prefix, flat)
+                    _append_job_item(self.result, url, "existing" if exists else "available",
+                                     publication=mag_name, special=flat)
+                self.result["incomplete"] = bool(self._had_failures or self.result["next_pages"])
+                self.outcome = OUTCOME_FAILED if self._had_failures else (OUTCOME_SUCCESS if self.result["items"] else OUTCOME_NO_RESULTS)
+                return
 
             total = len(all_tasks)
             self._log(f"\nTotal issues found: {total}")
@@ -2755,8 +2907,45 @@ class DownloadWorker(QThread):
                 pending: dict = {}   # future → (issue_url, mag_name)
                 self._pending_futures = pending
 
+                def drain_completed(block=False):
+                    nonlocal done
+                    if not pending:
+                        return
+                    completed, _ = wait(
+                        tuple(pending),
+                        timeout=None if block else 0,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    for fut in completed:
+                        issue_url, mag_name, scoped_key_value = pending.pop(fut)
+                        if fut.cancelled():
+                            continue
+                        try:
+                            ok, result = fut.result()
+                        except Exception as exc:
+                            ok, result = False, str(exc)
+                        if not ok:
+                            self._had_failures = True
+                        _handle_result(ok, result, issue_url,
+                                       progress, completed_set, self._log,
+                                       progress_key_value=scoped_key_value)
+                        _append_job_item(
+                            self.result, issue_url,
+                            "saved" if ok else _job_status(result),
+                            path=result if ok else None,
+                            detail="" if ok else result,
+                            publication=mag_name,
+                        )
+                        done += 1
+                        self._emit_progress(done, total, mag_name, mag_done, mag_total)
+
                 try:
                     for issue_url, dest_dir, prefix, flat, mag_name in all_tasks:
+                        if not self._checkpoint():
+                            self._log("Stopped by user.")
+                            cancel_pending_futures(pending)
+                            break
+                        drain_completed()
                         if self._stop:
                             self._log("Stopped by user.")
                             cancel_pending_futures(pending)
@@ -2770,9 +2959,13 @@ class DownloadWorker(QThread):
                             issue_url, dest_dir, prefix, flat, existing_index, self._log,
                         ):
                             self._log(f"[exists] {issue_url}")
+                            paths = _existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index)
+                            valid_paths = [str(path) for path in paths if _verify_pdf(str(path))]
+                            _append_job_item(self.result, issue_url, "existing", path=valid_paths[0] if valid_paths else None,
+                                             publication=mag_name, special=flat)
                             completed_set.add(issue_url)
                             _record_progress_completion(progress, issue_url, scoped_key_value)
-                            save_progress(progress)
+                            save_progress(progress, log_fn=self._log)
                             done += 1
                             self._emit_progress(done, total, mag_name, mag_done, mag_total)
                             continue
@@ -2789,7 +2982,7 @@ class DownloadWorker(QThread):
                             self._log(
                                 f"[retry] Previously completed issue has no PDF in the destination: {issue_url}"
                             )
-                            save_progress(progress)
+                            save_progress(progress, log_fn=self._log)
 
                         self._log(f"[{done + 1}/{total}] {issue_url}")
                         try:
@@ -2807,6 +3000,8 @@ class DownloadWorker(QThread):
                         except Exception as e:
                             self._had_failures = True
                             self._log(f"  Error loading page: {e}")
+                            _append_job_item(self.result, issue_url, "failed", detail=str(e),
+                                             publication=mag_name, special=flat)
                             _handle_result(False, str(e), issue_url,
                                            progress, completed_set, self._log,
                                            progress_key_value=scoped_key_value)
@@ -2817,15 +3012,14 @@ class DownloadWorker(QThread):
                         if mode == "mode1":
                             try:
                                 cookies = downloader._run_browser_command(
-                                    lambda: {
-                                        c["name"]: c["value"]
-                                        for c in downloader._driver.get_cookies()
-                                    },
+                                    lambda: [dict(c) for c in downloader._driver.get_cookies()],
                                     description="Read browser cookies",
                                 )
                             except Exception as e:
                                 self._had_failures = True
                                 self._log(f"  Error reading browser cookies: {e}")
+                                _append_job_item(self.result, issue_url, "failed", detail=str(e),
+                                                 publication=mag_name, special=flat)
                                 _handle_result(
                                     False, str(e), issue_url,
                                     progress, completed_set, self._log,
@@ -2834,12 +3028,13 @@ class DownloadWorker(QThread):
                                 done += 1
                                 self._emit_progress(done, total, mag_name, mag_done, mag_total)
                                 continue
-                            fut = pool.submit(
-                                fetch_pdf, pdf_url, dest_dir, prefix,
+                            self.signals.status_msg.emit(f"Downloading · {_job_title(issue_url)}")
+                            fut = pool.submit(fetch_pdf, pdf_url, dest_dir, prefix,
                                 cookies, flat, downloader.download_dir, self._log,
-                                issue_url=issue_url,
-                            )
+                                issue_url=issue_url, stop_requested=lambda: self._stop)
                             pending[fut] = (issue_url, mag_name, scoped_key_value)
+                            if len(pending) >= 6:
+                                drain_completed(block=True)
                             # Don't increment done yet — wait for future to complete
                         elif mode == "mode2":
                             try:
@@ -2864,9 +3059,14 @@ class DownloadWorker(QThread):
                             _handle_result(ok, result, issue_url,
                                            progress, completed_set, self._log,
                                            progress_key_value=scoped_key_value)
+                            _append_job_item(self.result, issue_url,
+                                             "saved" if ok else _job_status(result),
+                                             path=result if ok else None,
+                                             detail="" if ok else result,
+                                             publication=mag_name, special=flat)
                             done += 1
                             self._emit_progress(done, total, mag_name, mag_done, mag_total)
-                            time.sleep(1 + random.uniform(0, 0.5))
+                            self._cooldown(1 + random.uniform(0, 0.5))
                         else:  # mode3
                             if mode_detail == "gated":
                                 self._had_failures = True
@@ -2878,6 +3078,8 @@ class DownloadWorker(QThread):
                                 issue_url, progress, completed_set, self._log,
                                 progress_key_value=scoped_key_value,
                             )
+                            _append_job_item(self.result, issue_url, _job_status(result),
+                                             detail=result, publication=mag_name, special=flat)
                             done += 1
                             self._emit_progress(done, total, mag_name, mag_done, mag_total)
 
@@ -2885,33 +3087,26 @@ class DownloadWorker(QThread):
                     # drained so the executor can shut down cleanly.
                     if self._stop:
                         cancel_pending_futures(pending)
-                    for fut in as_completed(pending):
-                        if fut.cancelled():
-                            continue
-                        issue_url, mag_name, scoped_key_value = pending[fut]
-                        try:
-                            ok, result = fut.result()
-                        except Exception as e:
-                            ok, result = False, str(e)
-                        if not ok:
-                            self._had_failures = True
-                        _handle_result(ok, result, issue_url,
-                                       progress, completed_set, self._log,
-                                       progress_key_value=scoped_key_value)
-                        done += 1
-                        self._emit_progress(done, total, mag_name, mag_done, mag_total)
+                    while pending:
+                        drain_completed(block=True)
                 finally:
                     self._pending_futures = {}
 
             if self._stop:
+                self.result["counts"]["cancelled"] += max(0, total - len(self.result["items"]))
+                self.result["incomplete"] = True
                 self.outcome = OUTCOME_CANCELLED
                 self._log("\nSession cancelled.")
             elif self._had_failures:
+                self.result["incomplete"] = True
                 self.outcome = OUTCOME_FAILED
                 self._log("\nSession finished with failures.")
             else:
+                self.result["incomplete"] = bool(self.result["next_pages"])
                 self.outcome = OUTCOME_SUCCESS
-                self._log(f"\nSession complete. {len(progress['completed'])} total downloaded.")
+                counts = self.result["counts"]
+                self._log(f"\nThis run saved {counts['saved']} PDFs, found {counts['existing']} existing "
+                          f"and marked {counts['unavailable']} unavailable.")
 
             # Save cookies at the end of a successful run
             if self.cookies_path:
@@ -2927,22 +3122,121 @@ class DownloadWorker(QThread):
             self.signals.finished.emit()
 
 
+class AccountWorker(QThread):
+    """Check or refresh the shared browser session without exposing cookie values."""
+    def __init__(self, action: str, cookies_path: str | None):
+        super().__init__()
+        if action not in {"check", "sign_in", "refresh"}:
+            raise ValueError("action must be check, sign_in, or refresh")
+        self.action, self.cookies_path = action, cookies_path or DEFAULT_COOKIES_FILE
+        self.signals = WorkerSignals()
+        self.result = {"verified": False}
+        self.outcome = OUTCOME_IDLE
+        self._stop_event = threading.Event()
+
+    def stop(self): self._stop_event.set()
+
+    def run(self):
+        browser = None
+        self.outcome = OUTCOME_RUNNING
+        try:
+            self.signals.status_msg.emit(
+                "Checking the saved Trains.com session…" if self.action == "check"
+                else "Opening Trains.com sign-in…"
+            )
+            browser = MagazineDownloader(download_dir=_BASE_DIR, headless=False,
+                                         log_fn=self.signals.log.emit,
+                                         stop_requested=lambda: self._stop_event.is_set())
+            cookies = load_cookies(self.cookies_path) if os.path.exists(self.cookies_path) else []
+            if cookies: browser.add_cookies(cookies)
+            verified = bool(cookies and browser.is_logged_in())
+            if self.action == "check":
+                self.result["verified"] = verified
+                self.outcome = OUTCOME_SUCCESS if verified else OUTCOME_FAILED
+                self.signals.status_msg.emit(
+                    "Saved session verified." if verified
+                    else "No valid saved session. Choose Sign in to authenticate."
+                )
+                return
+            if not verified:
+                self.signals.status_msg.emit(
+                    "Saved session expired; sign in to refresh it…" if cookies
+                    else "Sign in to Trains.com in the browser window…"
+                )
+                if not browser.wait_for_manual_login(timeout=LOGIN_TIMEOUT,
+                        progress_fn=self.signals.status_msg.emit,
+                        stop_requested=lambda: self._stop_event.is_set()):
+                    self.outcome = OUTCOME_CANCELLED if self._stop_event.is_set() else OUTCOME_FAILED
+                    if self.outcome == OUTCOME_FAILED:
+                        self.signals.error.emit("Sign-in was not completed. Try again when Trains.com is available.")
+                    return
+                verified = browser.is_logged_in()
+            if self._stop_event.is_set():
+                self.outcome = OUTCOME_CANCELLED
+                return
+            if verified and self.action in {"sign_in", "refresh"}:
+                browser.save_cookies(self.cookies_path)
+            self.result["verified"] = bool(verified)
+            self.outcome = OUTCOME_SUCCESS if verified else OUTCOME_FAILED
+            self.signals.status_msg.emit(
+                "Saved session verified and refreshed." if self.outcome == OUTCOME_SUCCESS
+                else "Trains.com sign-in could not be verified."
+            )
+        except Exception as exc:
+            self.result["detail"] = str(exc)
+            self.outcome = OUTCOME_FAILED
+            self.signals.error.emit(str(exc))
+        finally:
+            if browser: browser.close()
+            self.signals.finished.emit()
+
+
 class TrackPlanWorker(QThread):
     """Downloads individual PDFs from the authenticated track plan database."""
 
-    def __init__(self, destination_dir: str, cookies_path: str | None):
+    def __init__(self, destination_dir: str, cookies_path: str | None, *,
+                 catalog_only: bool = False, selected_urls: list[str] | None = None,
+                 full_scan: bool = False):
         super().__init__()
         self.destination_dir = os.path.abspath(destination_dir)
         self.cookies_path = cookies_path or DEFAULT_COOKIES_FILE
+        self.catalog_only = bool(catalog_only)
+        self.selected_urls = None if selected_urls is None else set(selected_urls)
+        self.full_scan = bool(full_scan)
         self.signals = WorkerSignals()
-        self._stop = False
+        self._stop_event = threading.Event()
+        self._pause_condition = threading.Condition()
+        self._paused = False
         self._had_failures = False
         self.outcome = OUTCOME_IDLE
+        self.result = _empty_job_result(self.catalog_only)
 
     def stop(self):
-        self._stop = True
+        self._stop_event.set()
+        with self._pause_condition: self._pause_condition.notify_all()
+
+    def pause(self):
+        with self._pause_condition: self._paused = True
+
+    def resume(self):
+        with self._pause_condition:
+            self._paused = False
+            self._pause_condition.notify_all()
+
+    def _checkpoint(self):
+        with self._pause_condition:
+            while self._paused and not self._stop_event.is_set(): self._pause_condition.wait(.1)
+        return not self._stop_event.is_set()
+
+    @property
+    def _stop(self): return self._stop_event.is_set()
+
+    @_stop.setter
+    def _stop(self, value):
+        if value: self._stop_event.set()
 
     def _log(self, message: str):
+        message = redact(message)
         logger.info(message)
         self.signals.log.emit(message)
 
@@ -3001,7 +3295,23 @@ class TrackPlanWorker(QThread):
         self.outcome = OUTCOME_RUNNING
         self._had_failures = False
         try:
+            if self.selected_urls == set():
+                self.outcome = OUTCOME_NO_RESULTS
+                return
             os.makedirs(self.destination_dir, exist_ok=True)
+            mapping_path = os.path.join(self.destination_dir, "track_plans.json")
+            try:
+                with open(mapping_path, "r", encoding="utf-8") as stream:
+                    mapping_data = json.load(stream)
+                if not isinstance(mapping_data, dict): mapping_data = {}
+            except (OSError, ValueError):
+                mapping_data = {}
+            self.result["last_complete_scan"] = mapping_data.get("_last_complete_scan")
+
+            def valid_plan(path):
+                return bool(isinstance(path, str) and Path(path).resolve().parent == Path(self.destination_dir).resolve()
+                            and Path(path).suffix.lower() == ".pdf" and os.path.isfile(path) and _verify_pdf(path))
+
             self._log("Starting browser for the track plan database…")
             downloader = MagazineDownloader(
                 download_dir=self.destination_dir,
@@ -3043,16 +3353,14 @@ class TrackPlanWorker(QThread):
                     self._log(f"Cookies saved to {self.cookies_path}")
             authenticated = True
 
-            import requests
-
-            session = requests.Session()
+            session = TrainsSession(downloader._cookie_dict())
             session.headers.update({
                 "User-Agent": HTTP_USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml,application/pdf,*/*",
             })
-            session.cookies.update(downloader._cookie_dict())
 
             plan_urls: list[str] = []
+            plan_titles: dict[str, str] = {}
             page_number = 1
             max_page = 1
             scan_complete = False
@@ -3064,6 +3372,8 @@ class TrackPlanWorker(QThread):
                     self._log("Track plan scan stopped by user.")
                     return
 
+                if not self._checkpoint():
+                    break
                 page_url = (
                     TRACK_PLAN_DATABASE_URL
                     if page_number == 1
@@ -3078,6 +3388,10 @@ class TrackPlanWorker(QThread):
                     page_plans, discovered_max = _extract_track_plan_listing(
                         html, page_url
                     )
+                    for href, text in _extract_anchor_links(html, page_url):
+                        canonical = _canonical_url(href)
+                        if canonical in page_plans and text:
+                            plan_titles[canonical] = text.strip()
                     if not page_plans:
                         raise ArchiveScanError(
                             f"Track plan database page {page_number} contained no plan links.",
@@ -3118,6 +3432,12 @@ class TrackPlanWorker(QThread):
                 self.outcome = OUTCOME_CANCELLED
                 self._log("Track plan scan stopped by user.")
                 return
+            if scan_complete and not access_lost and not self._had_failures:
+                timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                mapping_data["_last_complete_scan"] = self.result["last_complete_scan"] = timestamp
+                atomic_json(mapping_path, mapping_data)
+            else:
+                self.result["incomplete"] = True
             if not plan_urls:
                 self.outcome = OUTCOME_FAILED if self._had_failures else OUTCOME_NO_RESULTS
                 if self.outcome == OUTCOME_NO_RESULTS:
@@ -3129,6 +3449,21 @@ class TrackPlanWorker(QThread):
                     "Refresh the shared cookies and start again."
                 )
                 self.outcome = OUTCOME_FAILED
+                return
+
+            if self.selected_urls is not None:
+                plan_urls = [url for url in plan_urls if _selection_url(url) in self.selected_urls]
+
+            if self.catalog_only:
+                for plan_url in plan_urls:
+                    record = mapping_data.get(plan_url, {})
+                    path = record.get("path") if isinstance(record, dict) else None
+                    valid = valid_plan(path)
+                    title = plan_titles.get(plan_url) or (record.get("title") if isinstance(record, dict) else None) or _job_title(plan_url)
+                    _append_job_item(self.result, plan_url, "existing" if valid else "available",
+                                     title=title, path=path if valid else None)
+                self.result["incomplete"] = not scan_complete or self._had_failures
+                self.outcome = OUTCOME_FAILED if self._had_failures else (OUTCOME_SUCCESS if self.result["items"] else OUTCOME_NO_RESULTS)
                 return
 
             self._log(
@@ -3147,7 +3482,7 @@ class TrackPlanWorker(QThread):
             existing = 0
 
             for index, plan_url in enumerate(plan_urls, 1):
-                if self._stop:
+                if not self._checkpoint():
                     break
                 slug = urlsplit(plan_url).path.rstrip("/").rsplit("/", 1)[-1]
                 label = slug.replace("-", " ")
@@ -3156,15 +3491,29 @@ class TrackPlanWorker(QThread):
                 )
                 stop_for_access = False
 
+                old_record = mapping_data.get(plan_url, {})
+                old_path = old_record.get("path") if isinstance(old_record, dict) else None
+                old_pdf = old_record.get("pdf_url") if isinstance(old_record, dict) else None
+                old_title = old_record.get("title") if isinstance(old_record, dict) else None
+                if not self.full_scan and old_pdf and valid_plan(old_path):
+                    title = plan_titles.get(plan_url) or old_title or label.title()
+                    _append_job_item(self.result, plan_url, "existing", title=title, path=old_path)
+                    existing += 1
+                    done += 1
+                    self.signals.progress.emit(done, total)
+                    continue
+
                 try:
                     time.sleep(TRACK_PLAN_REQUEST_DELAY)
                     html, _final_url = self._fetch_page(
                         downloader, session, plan_url
                     )
                     pdf_url = _extract_track_plan_pdf_url(html, plan_url)
+                    title = plan_titles.get(plan_url) or _job_title(plan_url)
                     if not pdf_url:
                         self._had_failures = True
                         self._log(f"[error] No plan PDF link found: {plan_url}")
+                        _append_job_item(self.result, plan_url, "unavailable", title=title, detail="No plan PDF link found")
                     else:
                         scoped_key = progress_key(
                             pdf_url, self.destination_dir, flat=True
@@ -3173,17 +3522,21 @@ class TrackPlanWorker(QThread):
                         expected_path = os.path.join(
                             self.destination_dir, filename
                         )
-                        if _is_progress_completed(
-                            progress, pdf_url, self.destination_dir, flat=True
-                        ):
-                            self._log(f"[skip] {filename}")
-                            existing += 1
-                        elif os.path.isfile(expected_path) and _verify_pdf(expected_path):
+                        mapped_path = old_record.get("path") if isinstance(old_record, dict) else None
+                        maps_this_pdf = (
+                            isinstance(old_record, dict)
+                            and old_pdf == pdf_url
+                            and mapped_path
+                        )
+                        if maps_this_pdf and valid_plan(mapped_path):
                             self._log(f"[exists] {filename}")
                             _record_progress_completion(
                                 progress, pdf_url, scoped_key
                             )
-                            save_progress(progress)
+                            save_progress(progress, log_fn=self._log)
+                            mapping_data[plan_url] = {"pdf_url": pdf_url, "path": mapped_path, "title": title}
+                            atomic_json(mapping_path, mapping_data)
+                            _append_job_item(self.result, plan_url, "existing", title=title, path=mapped_path)
                             existing += 1
                         else:
                             time.sleep(TRACK_PLAN_REQUEST_DELAY)
@@ -3198,22 +3551,28 @@ class TrackPlanWorker(QThread):
                                 _record_progress_completion(
                                     progress, pdf_url, scoped_key
                                 )
-                                save_progress(progress)
+                                save_progress(progress, log_fn=self._log)
+                                mapping_data[plan_url] = {"pdf_url": pdf_url, "path": result, "title": title}
+                                atomic_json(mapping_path, mapping_data)
+                                _append_job_item(self.result, plan_url, "saved", title=title, path=result)
                                 downloaded += 1
                             elif result == "cancelled":
                                 self._stop = True
                             else:
                                 self._had_failures = True
                                 self._log(f"[error] {filename}: {result}")
+                                _append_job_item(self.result, plan_url, _job_status(result), title=title, detail=result)
                                 if result.startswith("Access denied"):
                                     stop_for_access = True
                 except TrackPlanAccessError as exc:
                     self._had_failures = True
                     self._log(f"[error] Track plan access stopped: {exc}")
+                    _append_job_item(self.result, plan_url, "failed", title=label.title(), detail=str(exc))
                     stop_for_access = True
                 except Exception as exc:
                     self._had_failures = True
                     self._log(f"[error] Could not process {plan_url}: {exc}")
+                    _append_job_item(self.result, plan_url, "failed", title=label.title(), detail=str(exc))
 
                 if self._stop:
                     break
@@ -3231,15 +3590,19 @@ class TrackPlanWorker(QThread):
                 downloader.save_cookies(self.cookies_path)
 
             if self._stop:
+                self.result["incomplete"] = True
+                self.result["counts"]["cancelled"] += max(0, total - len(self.result["items"]))
                 self.outcome = OUTCOME_CANCELLED
                 self._log("Track plan download stopped by user.")
             elif self._had_failures or not scan_complete:
+                self.result["incomplete"] = True
                 self.outcome = OUTCOME_FAILED
                 self._log(
                     f"Track plan run finished with failures: {downloaded} downloaded, "
                     f"{existing} already present or skipped."
                 )
             else:
+                self.result["incomplete"] = False
                 self.outcome = OUTCOME_SUCCESS
                 self._log(
                     f"Track plan run complete: {downloaded} downloaded, "
@@ -3259,7 +3622,9 @@ class TrackPlanWorker(QThread):
 
 class OrganizeWorker(QThread):
     """Runs organize_pdfs in a background thread."""
-    def __init__(self, source_dir: str, dest_dir: str, hint_prefix: str | None):
+    def __init__(self, source_dir: str, dest_dir: str, hint_prefix: str | None, *,
+                 mode="move", stamp_metadata=True, force_recheck=False,
+                 start_year=None, end_year=None, preview_copy=False):
         super().__init__()
         self.source_dir  = source_dir
         self.dest_dir    = dest_dir
@@ -3267,10 +3632,25 @@ class OrganizeWorker(QThread):
         self.signals     = WorkerSignals()
         self.result      = None   # filled in by run()
         self._cancel_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+        self.mode = mode
+        self.stamp_metadata = stamp_metadata
+        self.force_recheck = force_recheck
+        self.start_year = start_year
+        self.end_year = end_year
+        self.preview_copy = preview_copy
         self.outcome = OUTCOME_IDLE
 
     def stop(self):
         self._cancel_event.set()
+        self._pause_event.set()
+
+    def pause(self):
+        self._pause_event.clear()
+
+    def resume(self):
+        self._pause_event.set()
 
     def run(self):
         self.outcome = OUTCOME_RUNNING
@@ -3283,6 +3663,13 @@ class OrganizeWorker(QThread):
                 progress_fn=self.signals.progress.emit,
                 cancel_event=self._cancel_event,
                 status_fn=self.signals.status_msg.emit,
+                mode=self.mode,
+                stamp_metadata=self.stamp_metadata,
+                force_recheck=self.force_recheck,
+                start_year=self.start_year,
+                end_year=self.end_year,
+                preview_copy=self.preview_copy,
+                pause_event=self._pause_event,
             )
         except Exception as e:
             self.outcome = OUTCOME_FAILED
@@ -3303,6 +3690,7 @@ class OrganizeWorker(QThread):
                     self.result.already_correct,
                     self.result.unrecognized,
                     self.result.corrupt,
+                    self.result.scanned,
                 )):
                     self.outcome = OUTCOME_NO_RESULTS
                 else:
@@ -3321,6 +3709,9 @@ class OrganizeWorker(QThread):
                     f"\nMoved: {result.moved}\nAlready organized: {result.already_correct}"
                     f"\nUnrecognized: {result.unrecognized}\nUnreadable PDFs: {result.corrupt}"
                     f"\nConflicts: {result.conflicts}\nMetadata updated: {result.metadata_stamped}"
+                    f"\nMode: {result.mode}\nScanned: {result.scanned}\nCopied: {result.copied}"
+                    f"\nAmbiguous: {result.ambiguous}\nDuplicates: {result.duplicates}\nCached: {result.cached}"
+                    f"\nJournal: {result.journal_path}"
                     "\nConflicts and metadata updates can overlap moved or already organized files."
                     + ("\nScan: Complete." if result.scan_complete else "\nScan: Partial; completed files and findings have been kept.")
                 )
@@ -3337,7 +3728,9 @@ class MissingIssuesWorker(QThread):
 
     def __init__(self, prefix: str, archive_url: str,
                  missing_by_year: dict[str, list[str]],
-                 dest_dir: str, cookies_path: str | None, headless: bool):
+                 dest_dir: str, cookies_path: str | None, headless: bool,
+                 *, include_specials: bool = False, selected_urls: list[str] | None = None,
+                 max_pages: int = 110):
         super().__init__()
         self.prefix          = prefix
         self.archive_url     = archive_url
@@ -3345,30 +3738,69 @@ class MissingIssuesWorker(QThread):
         self.dest_dir        = dest_dir
         self.cookies_path    = cookies_path
         self.headless        = headless
+        self.include_specials = bool(include_specials)
+        self.selected_urls = None if selected_urls is None else set(selected_urls)
+        self.max_pages = max(1, int(max_pages))
         self.signals         = WorkerSignals()
-        self._stop           = False
+        self._stop_event = threading.Event()
+        self._pause_condition = threading.Condition()
+        self._paused = False
         self.outcome         = OUTCOME_IDLE
         self._had_failures   = False
+        self.result = _empty_job_result(False)
 
     def stop(self):
-        self._stop = True
+        self._stop_event.set()
+        with self._pause_condition: self._pause_condition.notify_all()
+
+    def pause(self):
+        with self._pause_condition: self._paused = True
+
+    def resume(self):
+        with self._pause_condition:
+            self._paused = False
+            self._pause_condition.notify_all()
+
+    def _checkpoint(self):
+        with self._pause_condition:
+            while self._paused and not self._stop_event.is_set(): self._pause_condition.wait(.1)
+        return not self._stop_event.is_set()
+
+    @property
+    def _stop(self): return self._stop_event.is_set()
+
+    @_stop.setter
+    def _stop(self, value):
+        if value: self._stop_event.set()
 
     def _log(self, msg: str):
+        msg = redact(msg)
         logger.info(msg)
         self.signals.log.emit(msg)
+
+    def _cooldown(self, seconds: float) -> bool:
+        deadline = time.monotonic() + max(0, seconds)
+        while not self._stop and time.monotonic() < deadline:
+            if not self._checkpoint():
+                return False
+            self._stop_event.wait(min(.1, max(0, deadline - time.monotonic())))
+        return not self._stop
 
     def run(self):
         downloader = None
         self.outcome = OUTCOME_RUNNING
         self._had_failures = False
         try:
+            if self.selected_urls == set():
+                self.outcome = OUTCOME_NO_RESULTS
+                return
             # Build set of (year, month) targets
             targets: set[tuple[str, str]] = {
                 (year, month)
                 for year, months in self.missing_by_year.items()
                 for month in months
             }
-            if not targets:
+            if not targets and not self.include_specials:
                 self.outcome = OUTCOME_NO_RESULTS
                 self._log("No missing issues to download.")
                 return
@@ -3379,8 +3811,9 @@ class MissingIssuesWorker(QThread):
                 download_dir=self.dest_dir,
                 headless=self.headless,
                 log_fn=self.signals.log.emit,
-                stop_requested=lambda: self._stop,
+                stop_requested=lambda: not self._checkpoint(),
             )
+            downloader.stage = self.signals.status_msg.emit
 
             # Authentication
             logged_in = False
@@ -3423,7 +3856,7 @@ class MissingIssuesWorker(QThread):
             self._log(f"Scanning archive: {self.archive_url}")
             try:
                 links = downloader.collect_all_issue_links(
-                    self.archive_url, max_pages=110, hint_prefix=self.prefix
+                    self.archive_url, max_pages=self.max_pages, hint_prefix=self.prefix
                 )
             except ArchiveScanError as exc:
                 self._had_failures = True
@@ -3432,6 +3865,27 @@ class MissingIssuesWorker(QThread):
                     f"Archive scan incomplete for {self.prefix}: {exc}; "
                     f"continuing with {len(links)} issue(s) found so far."
                 )
+            next_page = getattr(downloader, "next_archive_page", None)
+            if next_page: self.result["next_pages"][self.archive_url] = int(next_page)
+            special_links = []
+            if self.include_specials and not self._stop:
+                specials_url = self.archive_url.rstrip("/") + "/special-issues/"
+                self._log(f"Scanning special issues: {specials_url}")
+                try:
+                    special_links = downloader.collect_all_issue_links(
+                        specials_url, max_pages=self.max_pages,
+                        hint_prefix=self.prefix, allow_empty=True,
+                    )
+                except ArchiveScanError as exc:
+                    self._had_failures = True
+                    special_links = exc.partial_links
+                    self._log(
+                        f"Special-issue scan incomplete for {self.prefix}: {exc}; "
+                        f"continuing with {len(special_links)} issue(s) found so far."
+                    )
+                next_page = getattr(downloader, "next_archive_page", None)
+                if next_page:
+                    self.result["next_pages"][specials_url] = int(next_page)
             if self._stop:
                 self.outcome = OUTCOME_CANCELLED
                 self._log("Missing-issue archive scan stopped by user.")
@@ -3453,13 +3907,18 @@ class MissingIssuesWorker(QThread):
                     _index_existing_downloads(special_dir, self.prefix),
             }
             for url in links:
+                if self.selected_urls is not None and _selection_url(url) not in self.selected_urls:
+                    continue
                 slug = url.rstrip("/").split("/")[-1]
                 parsed = parse_pdf_filename(slug + ".pdf", hint_prefix=self.prefix)
                 if parsed:
                     _, year, month = parsed
                     if month and (year, month) in targets:
                         matched.append((url, year, month))
-                else:
+            if self.include_specials:
+                for url in special_links:
+                    if self.selected_urls is not None and _selection_url(url) not in self.selected_urls:
+                        continue
                     # Special issue — skip if already downloaded in a prior run
                     special_key_value = progress_key(url, special_dir, True)
                     if _repair_existing_issue(
@@ -3468,9 +3927,10 @@ class MissingIssuesWorker(QThread):
                         self._log,
                     ):
                         _record_progress_completion(progress, url, special_key_value)
+                        _append_job_item(self.result, url, "existing", publication=self.prefix, special=True)
                         downloaded_specials.add(special_key_value)
-                        save_special_issues(downloaded_specials)
-                        save_progress(progress)
+                        save_special_issues(downloaded_specials, log_fn=self._log)
+                        save_progress(progress, log_fn=self._log)
                         continue
                     if special_key_value in downloaded_specials:
                         # The cache is only a hint; retry if its PDF disappeared.
@@ -3479,10 +3939,14 @@ class MissingIssuesWorker(QThread):
                             progress, url, special_key_value,
                             completed_set=completed_set,
                         )
-                        save_special_issues(downloaded_specials)
-                        save_progress(progress)
+                        save_special_issues(downloaded_specials, log_fn=self._log)
+                        save_progress(progress, log_fn=self._log)
                     special.append(url)
 
+            matched_urls = {url for url, _, _ in matched}
+            for year, month in sorted(targets):
+                if not any(y == year and m.casefold() == month.casefold() for _, y, m in matched):
+                    _append_job_item(self.result, "", "unresolved", title=f"{month} {year}", detail="No matching archive issue URL was found", publication=self.prefix)
             if not matched and not special:
                 self.outcome = (
                     OUTCOME_FAILED if self._had_failures else OUTCOME_NO_RESULTS
@@ -3508,7 +3972,7 @@ class MissingIssuesWorker(QThread):
 
             dl_count = 0
             for i, (url, year, month) in enumerate(matched, 1):
-                if self._stop:
+                if not self._checkpoint():
                     self._log("Stopped by user.")
                     break
 
@@ -3518,10 +3982,18 @@ class MissingIssuesWorker(QThread):
                     existing_issue_indexes[_download_index_key(self.dest_dir, self.prefix)],
                     self._log,
                 ):
+                    paths = _existing_issue_paths(
+                        url, self.dest_dir, self.prefix, False,
+                        existing_issue_indexes[_download_index_key(self.dest_dir, self.prefix)],
+                    )
+                    valid_paths = [str(path) for path in paths if _verify_pdf(str(path))]
+                    _append_job_item(self.result, url, "existing", title=f"{month} {year}",
+                                     path=valid_paths[0] if valid_paths else None,
+                                     publication=self.prefix)
                     self._log(f"[exists] {month} {year}")
                     completed_set.add(url)
                     _record_progress_completion(progress, url, scoped_key_value)
-                    save_progress(progress)
+                    save_progress(progress, log_fn=self._log)
                     dl_count += 1
                     self.signals.progress.emit(dl_count, total)
                     continue
@@ -3540,29 +4012,36 @@ class MissingIssuesWorker(QThread):
                     self._log(
                         f"[retry] Previously completed issue has no PDF in the destination: {url}"
                     )
-                    save_progress(progress)
+                    save_progress(progress, log_fn=self._log)
 
                 self._log(f"[{i}/{total}] {month} {year}  —  {url}")
                 os.makedirs(os.path.join(self.dest_dir, year), exist_ok=True)
 
-                ok, result = downloader.download_issue(url, dest_dir=self.dest_dir,
-                                                       hint_prefix=self.prefix)
+                try:
+                    ok, result = downloader.download_issue(
+                        url, dest_dir=self.dest_dir, hint_prefix=self.prefix
+                    )
+                except Exception as exc:
+                    ok, result = False, str(exc)
                 if not ok and "read-only" not in result and "No PDF download available" not in result:
                     self._had_failures = True
                 _handle_result(
                     ok, result, url, progress, completed_set, self._log,
                     progress_key_value=scoped_key_value,
                 )
+                _append_job_item(self.result, url, "saved" if ok else _job_status(result),
+                                 title=f"{month} {year}", path=result if ok else None,
+                                 detail="" if ok else result, publication=self.prefix)
                 if ok:
                     self._log(f"  Downloaded: {result}")
 
                 dl_count += 1
                 self.signals.progress.emit(dl_count, total)
                 if not self._stop:
-                    time.sleep(1 + random.uniform(0, 0.5))
+                    self._cooldown(1 + random.uniform(0, 0.5))
 
             for url in special:
-                if self._stop:
+                if not self._checkpoint():
                     self._log("Stopped by user.")
                     break
 
@@ -3570,26 +4049,33 @@ class MissingIssuesWorker(QThread):
                 self._log(f"[special] {slug}  —  {url}")
                 scoped_key_value = progress_key(url, special_dir, True)
 
-                ok, result = downloader.download_issue(url, dest_dir=special_dir,
-                                                       hint_prefix=self.prefix, flat=True)
+                try:
+                    ok, result = downloader.download_issue(
+                        url, dest_dir=special_dir, hint_prefix=self.prefix, flat=True
+                    )
+                except Exception as exc:
+                    ok, result = False, str(exc)
                 if not ok and "read-only" not in result and "No PDF download available" not in result:
                     self._had_failures = True
                 _handle_result(
                     ok, result, url, progress, completed_set, self._log,
                     progress_key_value=scoped_key_value,
                 )
+                _append_job_item(self.result, url, "saved" if ok else _job_status(result),
+                                 path=result if ok else None, detail="" if ok else result,
+                                 publication=self.prefix, special=True)
                 if ok:
                     downloaded_specials.add(scoped_key_value)
-                    save_special_issues(downloaded_specials)
+                    save_special_issues(downloaded_specials, log_fn=self._log)
                     self._log(f"  Downloaded: {result}")
                 elif "read-only" in result or "No PDF download available" in result:
                     downloaded_specials.discard(scoped_key_value)
-                    save_special_issues(downloaded_specials)
+                    save_special_issues(downloaded_specials, log_fn=self._log)
 
                 dl_count += 1
                 self.signals.progress.emit(dl_count, total)
                 if url != special[-1] and not self._stop:
-                    time.sleep(1 + random.uniform(0, 0.5))
+                    self._cooldown(1 + random.uniform(0, 0.5))
 
             if self._stop:
                 self.outcome = OUTCOME_CANCELLED
@@ -3615,1966 +4101,7 @@ class MissingIssuesWorker(QThread):
 
 
 # ------------------------------------------------------------------------------
-# GUI
-# ------------------------------------------------------------------------------
-_STYLESHEET = """
-/* ── Base ─────────────────────────────────────────────────────────────── */
-QMainWindow, QDialog { background-color: #13131f; }
-QWidget { color: #cdd6f4; font-family: "Segoe UI", system-ui, sans-serif; font-size: 10pt; background-color: transparent; }
-
-/* ── Mode toggle buttons ──────────────────────────────────────────────── */
-QPushButton[role="mode"] {
-    background: #1a1a2e;
-    border: 1px solid #2a2a3e;
-    border-bottom: none;
-    border-radius: 8px 8px 0 0;
-    padding: 8px 28px;
-    color: #585b70;
-    font-weight: 600;
-    font-size: 10pt;
-    min-height: 0;
-}
-QPushButton[role="mode"]:checked {
-    background: #1e1e2e;
-    border-color: #353550;
-    color: #cdd6f4;
-}
-QPushButton[role="mode"]:hover:!checked { color: #a6adc8; }
-
-/* ── Magazine chip buttons ────────────────────────────────────────────── */
-QPushButton[role="chip"] {
-    background: #252538;
-    border: 1px solid #353550;
-    border-radius: 20px;
-    padding: 4px 14px;
-    color: #585b70;
-    font-weight: 400;
-    font-size: 9.5pt;
-    min-height: 0;
-}
-QPushButton[role="chip"]:checked {
-    background: #2a3f6f;
-    border-color: #89b4fa;
-    color: #89b4fa;
-    font-weight: 600;
-}
-QPushButton[role="chip"]:hover:!checked { border-color: #45475a; color: #a6adc8; }
-QPushButton[role="chip"]:hover:checked  { background: #324878; }
-
-/* ── Section labels ───────────────────────────────────────────────────── */
-QLabel[role="section"] {
-    color: #a6adc8;
-    font-size: 8.5pt;
-    font-weight: 700;
-    letter-spacing: 0.1em;
-}
-
-/* ── Mode panel / auth row containers ────────────────────────────────── */
-QWidget#mode_panel {
-    background: #1e1e2e;
-    border: 1px solid #353550;
-    border-radius: 0 8px 8px 8px;
-}
-QWidget#auth_row {
-    background: #1a1a2e;
-    border: 1px solid #2a2a3e;
-    border-radius: 6px;
-}
-
-/* ── Inputs ───────────────────────────────────────────────────────────── */
-QLineEdit, QComboBox {
-    background: #252538;
-    border: 1px solid #353550;
-    border-radius: 6px;
-    padding: 6px 10px;
-    color: #cdd6f4;
-    selection-background-color: #89b4fa;
-    selection-color: #1e1e2e;
-    min-height: 28px;
-}
-QLineEdit:focus, QComboBox:focus { border-color: #89b4fa; background: #2a2a42; }
-QLineEdit:disabled, QComboBox:disabled { background: #181825; color: #45475a; }
-QLineEdit::placeholder { color: #585b70; }
-QComboBox::drop-down { border: none; width: 24px; }
-QComboBox::down-arrow { width: 10px; height: 10px; }
-QComboBox QAbstractItemView {
-    background: #252538;
-    border: 1px solid #45475a;
-    color: #cdd6f4;
-    selection-background-color: #89b4fa;
-    selection-color: #1e1e2e;
-    outline: none;
-    padding: 2px;
-}
-
-/* ── Buttons — base ───────────────────────────────────────────────────── */
-QPushButton {
-    background: #252538;
-    border: 1px solid #353550;
-    border-radius: 6px;
-    padding: 6px 16px;
-    color: #a6adc8;
-    font-weight: 500;
-    min-height: 28px;
-}
-QPushButton:hover  { background: #2e2e48; border-color: #89b4fa; color: #cdd6f4; }
-QPushButton:pressed { background: #383858; }
-QPushButton:disabled { background: #181825; color: #45475a; border-color: #252535; }
-QPushButton:focus, QCheckBox:focus { border: 2px solid #89b4fa; }
-
-/* ── Buttons — primary ────────────────────────────────────────────────── */
-QPushButton[role="primary"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #97c0ff, stop:1 #7aa2f7);
-    border: none;
-    border-bottom: 2px solid #5a7fd0;
-    border-radius: 6px;
-    color: #11111b;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    min-height: 34px;
-}
-QPushButton[role="primary"]:hover {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #aaceff, stop:1 #89b4fa);
-}
-QPushButton[role="primary"]:pressed  { background: #7aa2f7; border-bottom-width: 1px; }
-QPushButton[role="primary"]:disabled { background: #252538; color: #45475a; border: 1px solid #252535; }
-
-/* ── Buttons — danger ─────────────────────────────────────────────────── */
-QPushButton[role="danger"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #f5a0b8, stop:1 #e8708e);
-    border: none;
-    border-bottom: 2px solid #b85070;
-    border-radius: 6px;
-    color: #11111b;
-    font-weight: 700;
-    min-height: 34px;
-}
-QPushButton[role="danger"]:hover {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #f7b0c5, stop:1 #f38ba8);
-}
-QPushButton[role="danger"]:pressed  { background: #f38ba8; border-bottom-width: 1px; }
-QPushButton[role="danger"]:disabled { background: #252538; color: #45475a; border: 1px solid #252535; }
-
-/* ── Checkboxes ───────────────────────────────────────────────────────── */
-QCheckBox { color: #cdd6f4; spacing: 8px; }
-QCheckBox::indicator {
-    width: 17px; height: 17px;
-    border: 2px solid #484860;
-    border-radius: 4px;
-    background: #1e1e2e;
-}
-QCheckBox::indicator:hover   { border-color: #89b4fa; background: #252538; }
-QCheckBox::indicator:checked { background: #89b4fa; border-color: #89b4fa; }
-QCheckBox::indicator:checked:hover { background: #a6c8ff; border-color: #a6c8ff; }
-
-/* ── Progress bar ─────────────────────────────────────────────────────── */
-QProgressBar {
-    background: #252538;
-    border: none;
-    border-radius: 5px;
-    min-height: 6px;
-    max-height: 6px;
-    text-align: center;
-    color: transparent;
-}
-QProgressBar::chunk {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #89b4fa, stop:1 #cba6f7);
-    border-radius: 5px;
-}
-
-/* ── Log areas ────────────────────────────────────────────────────────── */
-QTextEdit {
-    background: #0d0d17;
-    border: 1px solid #252538;
-    border-radius: 8px;
-    color: #a6adc8;
-    selection-background-color: #313244;
-    padding: 8px;
-    font-family: "Cascadia Code", "Consolas", "Courier New", monospace;
-    font-size: 9pt;
-}
-
-/* ── Labels ───────────────────────────────────────────────────────────── */
-QLabel { color: #cdd6f4; background: transparent; }
-QLabel[role="muted"]    { color: #585b70; font-size: 9pt; }
-QLabel[role="app-name"] { color: #cdd6f4; font-size: 15pt; font-weight: 700; letter-spacing: -0.02em; }
-QLabel[role="status"]   { color: #a6adc8; font-size: 9pt; }
-
-/* ── Thin separator line ─────────────────────────────────────────────── */
-QFrame[frameShape="4"] { color: #2a2a3e; }
-QFrame[frameShape="5"] { color: #2a2a3e; }
-
-/* ── Scrollbars ───────────────────────────────────────────────────────── */
-QScrollBar:vertical   { background: transparent; width: 7px; margin: 0; }
-QScrollBar:horizontal { background: transparent; height: 7px; margin: 0; }
-QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
-    background: #353550; border-radius: 3px; min-height: 20px; min-width: 20px;
-}
-QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: #45475a; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { height: 0; width: 0; }
-
-/* ── Tooltips ─────────────────────────────────────────────────────────── */
-QToolTip {
-    background: #252538; border: 1px solid #45475a;
-    color: #cdd6f4; padding: 5px 10px; border-radius: 5px;
-}
-
-/* ── Message boxes ────────────────────────────────────────────────────── */
-QMessageBox { background: #1e1e2e; }
-QMessageBox QLabel { color: #cdd6f4; }
-
-/* ── Archive workstation redesign ───────────────────────────────────── */
-QMainWindow, QWidget {
-    background-color: #F6F3EC;
-    color: #17242B;
-    font-family: "Segoe UI", sans-serif;
-    font-size: 10pt;
-}
-QLabel { background-color: transparent; }
-QWidget#app_header { background: transparent; }
-QLabel#brand_mark {
-    background: #183B49;
-    color: #FFFCF7;
-    border-radius: 10px;
-    font-size: 14pt;
-    font-weight: 800;
-    padding: 8px;
-}
-QLabel[role="app-title"] { color: #17242B; font-size: 16pt; font-weight: 800; }
-QLabel[role="app-subtitle"] { color: #5B6A70; font-size: 9pt; }
-QLabel[role="page-title"] { color: #17242B; font-size: 20pt; font-weight: 800; }
-QLabel[role="page-description"] { color: #5B6A70; font-size: 10pt; }
-QLabel[role="eyebrow"] {
-    color: #5B6A70;
-    font-size: 8pt;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-}
-QLabel[role="muted"] { color: #5B6A70; font-size: 9pt; }
-QLabel[role="status"] { color: #183B49; font-size: 9pt; font-weight: 600; }
-QLabel#header_status {
-    background: #E5F0EA;
-    border: 1px solid #AACAB8;
-    border-radius: 14px;
-    color: #2E765F;
-    font-weight: 700;
-    padding: 6px 12px;
-}
-QLabel#header_status[state="failed"] { background: #F8E8E4; border-color: #DDB2AA; color: #AD4D45; }
-QLabel#header_status[state="cancelled"], QLabel#header_status[state="empty"] { background: #FAF0DE; border-color: #DFC285; color: #91631F; }
-QFrame#nav_rail {
-    background: #183B49;
-    border: none;
-    border-radius: 14px;
-}
-QLabel#nav_heading { color: #B6C9CE; font-size: 8pt; font-weight: 800; letter-spacing: 0.08em; }
-QToolButton#nav_button {
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    color: #DCE7E9;
-    min-height: 42px;
-    padding: 0 14px;
-    text-align: left;
-}
-QToolButton#nav_button:hover { background: #285565; border-color: #78949C; }
-QToolButton#nav_button:checked { background: #FFFCF7; color: #183B49; font-weight: 800; }
-QFrame[role="card"] {
-    background: #FFFCF7;
-    border: 1px solid #CEC8BB;
-    border-radius: 12px;
-}
-QFrame[role="card"] > QLabel[role="card-title"] { color: #17242B; font-size: 11pt; font-weight: 800; }
-QFrame#magazine_row { background: #F7F3EB; }
-QLabel#magazine_prefix { color: #183B49; font-size: 9pt; font-weight: 800; }
-QLabel#summary_value { color: #183B49; font-size: 18pt; font-weight: 800; }
-QLineEdit, QComboBox {
-    background: #FFFCF7;
-    border: 1px solid #B2ACA0;
-    border-radius: 7px;
-    color: #17242B;
-    min-height: 32px;
-    padding: 5px 10px;
-    selection-background-color: #D8E5E8;
-    selection-color: #17242B;
-}
-QLineEdit:focus, QComboBox:focus { background: #FFFFFF; border: 2px solid #A95530; }
-QLineEdit:disabled, QComboBox:disabled { background: #E8E3D9; color: #56666D; }
-QLineEdit::placeholder { color: #637177; }
-QComboBox QAbstractItemView { background: #FFFCF7; color: #17242B; selection-background-color: #D8E5E8; }
-QPushButton, QToolButton {
-    background: #E8E3D9;
-    border: 1px solid #B7B1A5;
-    border-radius: 7px;
-    color: #183B49;
-    min-height: 34px;
-    padding: 5px 14px;
-    font-weight: 600;
-}
-QPushButton:hover, QToolButton:hover { background: #DED8CD; border-color: #A95530; }
-QPushButton:pressed, QToolButton:pressed { background: #D2CBC0; }
-QPushButton:disabled, QToolButton:disabled { background: #E8E4DB; color: #56666D; border-color: #D2CCC2; }
-QPushButton:focus, QToolButton:focus, QCheckBox:focus { border: 2px solid #A95530; }
-QPushButton[role="primary"] { background: #A95530; border-color: #874226; color: #FFFCF7; font-weight: 800; min-height: 42px; }
-QPushButton[role="primary"]:hover { background: #914C2E; }
-QPushButton[role="primary"]:disabled { background: #E8E4DB; border-color: #D2CCC2; color: #56666D; }
-QPushButton[role="danger"] { background: #F8E8E4; border-color: #DDB2AA; color: #AD4D45; }
-QPushButton[role="danger"]:disabled { background: #E8E4DB; border-color: #D2CCC2; color: #56666D; }
-QCheckBox { color: #17242B; spacing: 8px; min-height: 36px; }
-QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #718087; border-radius: 4px; background: #FFFCF7; }
-QCheckBox::indicator:hover { border-color: #A95530; }
-QCheckBox::indicator:checked { background: #A95530; border-color: #874226; }
-QScrollArea { background: transparent; border: none; }
-QScrollArea > QWidget > QWidget { background: transparent; }
-QSplitter::handle { background: #CEC8BB; height: 5px; }
-QProgressBar { background: #DDD8CE; border: 1px solid #CEC8BB; border-radius: 5px; min-height: 9px; max-height: 9px; text-align: center; color: transparent; }
-QProgressBar::chunk { background: #A95530; border-radius: 4px; }
-QTextEdit {
-    background: #17242B;
-    border: 1px solid #5B6A70;
-    border-radius: 8px;
-    color: #F6F3EC;
-    selection-background-color: #365E6A;
-    padding: 8px;
-    font-family: "Cascadia Code", "Consolas", monospace;
-    font-size: 9pt;
-}
-QScrollBar:vertical { background: transparent; width: 9px; }
-QScrollBar::handle:vertical { background: #A9A398; border-radius: 4px; min-height: 24px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QToolTip { background: #183B49; border: 1px solid #78949C; color: #FFFCF7; padding: 5px 9px; }
-QMessageBox { background: #FFFCF7; }
-QMessageBox QLabel { color: #17242B; }
-"""
-
-
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle(f"Trains.com Downloader & Organizer v{APP_VERSION}")
-        self.resize(1040, 760)
-        self.setMinimumSize(800, 620)
-        self.worker:           DownloadWorker | None      = None
-        self._track_plan_worker: TrackPlanWorker | None    = None
-        self._org_worker:      OrganizeWorker | None      = None
-        self._missing_worker:  MissingIssuesWorker | None = None
-        self._org_hint:        str | None                 = None
-        self._org_dst:         str                        = ""
-        self._org_prefix:      str | None                 = None
-        self._missing_by_year: dict[str, list[str]]       = {}
-        self._raw_log_lines: list[str]                    = []
-        self._magazine_progress_rows: dict[str, tuple[QWidget, QProgressBar, QLabel]] = {}
-        self._build_ui()
-        self._load_settings()
-        self._setup_tray()
-
-    # -- UI construction ------------------------------------------------------
-    def _build_ui(self):
-        self.setStyleSheet(_STYLESHEET)
-        root = QWidget()
-        self.setCentralWidget(root)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(14, 14, 14, 12)
-        layout.setSpacing(6)
-
-        # ── Mode toggle ──────────────────────────────────────────────────────
-        toggle_row = QHBoxLayout()
-        toggle_row.setSpacing(2)
-        toggle_row.setContentsMargins(0, 0, 0, 0)
-        self._dl_mode_btn  = QPushButton("  Download  ")
-        self._org_mode_btn = QPushButton("  Organize  ")
-        for btn in (self._dl_mode_btn, self._org_mode_btn):
-            btn.setProperty("role", "mode")
-            btn.setCheckable(True)
-            btn.setAutoExclusive(True)
-        self._dl_mode_btn.setChecked(True)
-        self._dl_mode_btn.setAccessibleName("Download mode")
-        self._org_mode_btn.setAccessibleName("Organize mode")
-        self._dl_mode_btn.clicked.connect(lambda: self._switch_mode("download"))
-        self._org_mode_btn.clicked.connect(lambda: self._switch_mode("organize"))
-        toggle_row.addWidget(self._dl_mode_btn)
-        toggle_row.addWidget(self._org_mode_btn)
-        toggle_row.addStretch()
-        layout.addLayout(toggle_row)
-
-        # ── Stacked mode panels ──────────────────────────────────────────────
-        self._dl_panel  = self._make_download_panel()
-        self._org_panel = self._make_organize_panel()
-        for panel in (self._dl_panel, self._org_panel):
-            panel.setObjectName("mode_panel")
-            layout.addWidget(panel)
-        self._org_panel.setVisible(False)
-
-        layout.addSpacing(8)
-
-        # ── Shared auth row ──────────────────────────────────────────────────
-        auth_row = QWidget()
-        auth_row.setObjectName("auth_row")
-        auth_layout = QVBoxLayout(auth_row)
-        auth_layout.setContentsMargins(12, 8, 12, 8)
-        auth_layout.setSpacing(8)
-        cookie_row = QHBoxLayout()
-        cookie_row.setSpacing(8)
-        cookie_lbl = QLabel("COOKIE FILE")
-        cookie_lbl.setProperty("role", "section")
-        self.cookie_edit = QLineEdit(DEFAULT_COOKIES_FILE)
-        self.cookie_edit.setAccessibleName("Cookie file path")
-        cookie_lbl.setBuddy(self.cookie_edit)
-        cookie_browse = QPushButton("Browse…")
-        cookie_browse.setFixedWidth(80)
-        cookie_browse.setAccessibleName("Browse for cookie file")
-        cookie_browse.clicked.connect(self._browse_cookies)
-        cookie_row.addWidget(cookie_lbl)
-        cookie_row.addWidget(self.cookie_edit)
-        cookie_row.addWidget(cookie_browse)
-        auth_layout.addLayout(cookie_row)
-        auth_note = QLabel(
-            "Requires an active trains.com subscription. Leave the browser visible "
-            "for first-time login; the JSON cookie file stores your session and is "
-            "sensitive. Enable headless mode only after login succeeds."
-        )
-        auth_note.setProperty("role", "status")
-        auth_note.setWordWrap(True)
-        auth_layout.addWidget(auth_note)
-        self.org_headless_cb = QCheckBox("Hide browser for missing-issue downloads")
-        self.org_headless_cb.setAccessibleName("Hide browser for missing-issue downloads")
-        auth_layout.addWidget(self.org_headless_cb)
-        layout.addWidget(auth_row)
-
-        layout.addSpacing(8)
-
-        # ── Progress ─────────────────────────────────────────────────────────
-        prog_row = QHBoxLayout()
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setVisible(False)
-        self.status_label = QLabel("")
-        self.status_label.setProperty("role", "status")
-        prog_row.addWidget(self.progress_bar)
-        prog_row.addWidget(self.status_label)
-        layout.addLayout(prog_row)
-
-        self.magazine_progress_panel = QWidget()
-        self.magazine_progress_layout = QVBoxLayout(self.magazine_progress_panel)
-        self.magazine_progress_layout.setContentsMargins(0, 0, 0, 0)
-        self.magazine_progress_layout.setSpacing(3)
-        self.magazine_progress_panel.setVisible(False)
-        layout.addWidget(self.magazine_progress_panel)
-
-        # ── Log ──────────────────────────────────────────────────────────────
-        log_toolbar = QHBoxLayout()
-        log_toolbar.setSpacing(6)
-        self.log_filter = QLineEdit()
-        self.log_filter.setPlaceholderText("Filter log…")
-        self.log_filter.setAccessibleName("Log filter")
-        self.log_filter.textChanged.connect(self._refresh_log)
-        self.error_badge = QLabel("0 errors")
-        self.error_badge.setProperty("role", "status")
-        self.error_badge.setAccessibleName("Log error count")
-        self.copy_errors_btn = QPushButton("Copy Errors")
-        self.copy_errors_btn.setAccessibleName("Copy log errors")
-        self.copy_errors_btn.clicked.connect(self._copy_errors)
-        log_toolbar.addWidget(self.log_filter, 1)
-        log_toolbar.addWidget(self.error_badge)
-        log_toolbar.addWidget(self.copy_errors_btn)
-        layout.addLayout(log_toolbar)
-
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setAccessibleName("Activity log")
-        self.log.setMinimumHeight(90)
-        layout.addWidget(self.log)
-
-        self.cookie_edit.textChanged.connect(self._save_settings)
-        self.org_headless_cb.stateChanged.connect(self._save_settings)
-
-    def _switch_mode(self, mode: str):
-        self._dl_panel.setVisible(mode == "download")
-        self._org_panel.setVisible(mode == "organize")
-
-    def _make_download_panel(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
-
-        # ── Magazines ────────────────────────────────────────────────────────
-        mag_lbl = QLabel("MAGAZINES")
-        mag_lbl.setProperty("role", "section")
-        layout.addWidget(mag_lbl)
-        self.magazine_grid = QGridLayout()
-        self.magazine_grid.setHorizontalSpacing(6)
-        self.magazine_grid.setVerticalSpacing(6)
-        self.mag_chips: dict[str, QPushButton] = {}
-        for index, name in enumerate(MAGAZINES):
-            btn = QPushButton(name)
-            btn.setProperty("role", "chip")
-            btn.setCheckable(True)
-            btn.setChecked(True)
-            btn.setAccessibleName(f"Select {name} magazine")
-            btn.toggled.connect(self._save_settings)
-            self.mag_chips[name] = btn
-            row, column = divmod(index, 3)
-            self.magazine_grid.addWidget(btn, row, column)
-        for column in range(3):
-            self.magazine_grid.setColumnStretch(column, 1)
-        layout.addLayout(self.magazine_grid)
-
-        # ── Save location ─────────────────────────────────────────────────────
-        save_lbl = QLabel("SAVE LOCATION")
-        save_lbl.setProperty("role", "section")
-        layout.addWidget(save_lbl)
-        save_row = QHBoxLayout()
-        save_row.setSpacing(6)
-        self.dir_edit = QLineEdit(str(Path.home() / "Downloads" / "TrainsMagazines"))
-        self.dir_edit.setAccessibleName("Save location folder")
-        save_lbl.setBuddy(self.dir_edit)
-        browse_btn = QPushButton("Browse…")
-        browse_btn.setFixedWidth(80)
-        browse_btn.setAccessibleName("Browse for save location")
-        browse_btn.clicked.connect(self._browse_dir)
-        save_row.addWidget(self.dir_edit)
-        save_row.addWidget(browse_btn)
-        layout.addLayout(save_row)
-
-        # ── Options ───────────────────────────────────────────────────────────
-        opts_lbl = QLabel("OPTIONS")
-        opts_lbl.setProperty("role", "section")
-        layout.addWidget(opts_lbl)
-        opts_row = QHBoxLayout()
-        opts_row.setSpacing(16)
-        self.headless_cb = QCheckBox("Hide download browser")
-        self.headless_cb.setAccessibleName("Hide download browser")
-        self.headless_cb.setToolTip(
-            "Run without a visible browser window.\nRequires a valid saved cookie file."
-        )
-        self.test_cb = QCheckBox("Test mode")
-        self.test_cb.setAccessibleName("Test mode")
-        self.specials_cb = QCheckBox("Special issues")
-        self.specials_cb.setChecked(True)
-        self.specials_cb.setAccessibleName("Include special issues")
-        self.sort_combo = QComboBox()
-        self.sort_combo.addItems(["Newest first", "Oldest first"])
-        self.sort_combo.setFixedWidth(130)
-        self.sort_combo.setAccessibleName("Issue order")
-        for widget in (self.headless_cb, self.test_cb, self.specials_cb):
-            opts_row.addWidget(widget)
-        opts_row.addWidget(self.sort_combo)
-        opts_row.addStretch()
-        layout.addLayout(opts_row)
-
-        # ── Actions ───────────────────────────────────────────────────────────
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.start_btn = QPushButton("Start Download")
-        self.start_btn.setProperty("role", "primary")
-        self.start_btn.setAccessibleName("Start download")
-        self.start_btn.clicked.connect(self._start_download)
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setProperty("role", "danger")
-        self.stop_btn.setAccessibleName("Stop download")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self._stop_download)
-        self._clear_btn = QPushButton("Clear Cache")
-        self._clear_btn.setAccessibleName("Clear download cache")
-        self._clear_btn.clicked.connect(self._clear_progress)
-        btn_row.addWidget(self.start_btn, 2)
-        btn_row.addWidget(self.stop_btn, 1)
-        btn_row.addWidget(self._clear_btn, 1)
-        layout.addLayout(btn_row)
-
-        layout.addStretch()
-
-        self.dir_edit.textChanged.connect(self._save_settings)
-        self.headless_cb.stateChanged.connect(self._save_settings)
-        self.test_cb.stateChanged.connect(self._save_settings)
-        self.specials_cb.stateChanged.connect(self._save_settings)
-        self.sort_combo.currentIndexChanged.connect(self._save_settings)
-
-        return w
-
-    def _make_track_plans_panel(self) -> QWidget:
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(4, 4, 4, 12)
-        layout.setSpacing(12)
-        layout.addWidget(self._make_page_heading(
-            "Download track plans",
-            "Download the available Model Railroader Track Plan Database PDFs. "
-            "A large collection can take a while; you can stop and resume later.",
-        ))
-
-        self.track_plans_folder_edit = QLineEdit(
-            str(Path.home() / "Downloads" / "TrainsTrackPlans")
-        )
-        self.track_plans_folder_edit.setAccessibleName("Track plans save folder")
-        folder_card = self._make_path_card(
-            "Track plans folder",
-            "PDFs are saved here with their original filenames, separate from magazines.",
-            self.track_plans_folder_edit,
-            lambda: self._pick_dir(self.track_plans_folder_edit),
-        )
-        self.track_plans_browse_btn = folder_card.findChild(QPushButton)
-        layout.addWidget(folder_card)
-
-        access_note = QLabel(
-            "Uses the shared trains.com cookie file above. If it needs a fresh sign-in, "
-            "the browser will open and save the updated cookies for both download tabs."
-        )
-        access_note.setProperty("role", "muted")
-        access_note.setWordWrap(True)
-        layout.addWidget(access_note)
-
-        self.track_plans_validation = QLabel("")
-        self.track_plans_validation.setProperty("role", "status")
-        self.track_plans_validation.setWordWrap(True)
-        layout.addWidget(self.track_plans_validation)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.track_plans_start_btn = QPushButton("Download all track plans")
-        self.track_plans_start_btn.setProperty("role", "primary")
-        self.track_plans_start_btn.setAccessibleName("Download all track plans")
-        self.track_plans_start_btn.clicked.connect(self._start_track_plan_download)
-        self.track_plans_stop_btn = QPushButton("Stop")
-        self.track_plans_stop_btn.setProperty("role", "danger")
-        self.track_plans_stop_btn.setAccessibleName("Stop track plan download")
-        self.track_plans_stop_btn.setEnabled(False)
-        self.track_plans_stop_btn.clicked.connect(self._stop_track_plan_download)
-        actions.addWidget(self.track_plans_start_btn, 2)
-        actions.addWidget(self.track_plans_stop_btn, 1)
-        layout.addLayout(actions)
-        layout.addStretch()
-
-        self.track_plans_folder_edit.textChanged.connect(self._save_settings)
-        self._track_plans_config_controls = [
-            self.track_plans_folder_edit,
-            self.track_plans_browse_btn,
-            self.track_plans_start_btn,
-        ]
-        return content
-
-    def _make_organize_panel(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
-
-        # ── Source ───────────────────────────────────────────────────────────
-        src_lbl = QLabel("SOURCE FOLDER")
-        src_lbl.setProperty("role", "section")
-        layout.addWidget(src_lbl)
-        src_row = QHBoxLayout()
-        src_row.setSpacing(6)
-        self.src_edit = QLineEdit()
-        self.src_edit.setPlaceholderText("Folder containing PDFs to organize…")
-        self.src_edit.setAccessibleName("Source folder")
-        src_lbl.setBuddy(self.src_edit)
-        src_browse = QPushButton("Browse…")
-        src_browse.setFixedWidth(80)
-        src_browse.setAccessibleName("Browse for source folder")
-        src_browse.clicked.connect(lambda: self._pick_dir(self.src_edit))
-        src_row.addWidget(self.src_edit)
-        src_row.addWidget(src_browse)
-        layout.addLayout(src_row)
-
-        # ── Destination ──────────────────────────────────────────────────────
-        dst_lbl = QLabel("DESTINATION FOLDER")
-        dst_lbl.setProperty("role", "section")
-        layout.addWidget(dst_lbl)
-        dst_row = QHBoxLayout()
-        dst_row.setSpacing(6)
-        self.dst_edit = QLineEdit()
-        self.dst_edit.setPlaceholderText("Organized output folder (can be same as source)…")
-        self.dst_edit.setAccessibleName("Destination folder")
-        dst_lbl.setBuddy(self.dst_edit)
-        dst_browse = QPushButton("Browse…")
-        dst_browse.setFixedWidth(80)
-        dst_browse.setAccessibleName("Browse for destination folder")
-        dst_browse.clicked.connect(lambda: self._pick_dir(self.dst_edit))
-        dst_row.addWidget(self.dst_edit)
-        dst_row.addWidget(dst_browse)
-        layout.addLayout(dst_row)
-
-        # ── Prefix ───────────────────────────────────────────────────────────
-        pfx_lbl = QLabel("MAGAZINE PREFIX")
-        pfx_lbl.setProperty("role", "section")
-        layout.addWidget(pfx_lbl)
-        self.prefix_combo = QComboBox()
-        self.prefix_combo.addItem("Auto-detect")
-        for info in MAGAZINES.values():
-            self.prefix_combo.addItem(info["prefix"])
-        self.prefix_combo.setFixedWidth(140)
-        self.prefix_combo.setToolTip("Force a specific magazine prefix when auto-detect fails")
-        self.prefix_combo.setAccessibleName("Magazine prefix")
-        layout.addWidget(self.prefix_combo)
-
-        # ── Actions ───────────────────────────────────────────────────────────
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.org_btn = QPushButton("Organize PDFs")
-        self.org_btn.setProperty("role", "primary")
-        self.org_btn.setAccessibleName("Organize PDFs")
-        self.org_btn.clicked.connect(self._run_organize)
-        self.dl_missing_btn = QPushButton("Download Missing")
-        self.dl_missing_btn.setAccessibleName("Download missing issues")
-        self.dl_missing_btn.setEnabled(False)
-        self.dl_missing_btn.clicked.connect(self._start_missing_download)
-        self.dl_missing_stop_btn = QPushButton("Stop")
-        self.dl_missing_stop_btn.setProperty("role", "danger")
-        self.dl_missing_stop_btn.setAccessibleName("Stop missing-issue download")
-        self.dl_missing_stop_btn.setEnabled(False)
-        self.dl_missing_stop_btn.clicked.connect(self._stop_missing_download)
-        btn_row.addWidget(self.org_btn, 2)
-        btn_row.addWidget(self.dl_missing_btn, 2)
-        btn_row.addWidget(self.dl_missing_stop_btn, 1)
-        layout.addLayout(btn_row)
-
-        layout.addStretch()
-
-        self.src_edit.textChanged.connect(self._save_settings)
-        self.dst_edit.textChanged.connect(self._save_settings)
-        self.prefix_combo.currentIndexChanged.connect(self._save_settings)
-
-        return w
-
-    # -- Archive workstation shell ------------------------------------------
-    def _build_ui(self):
-        self.setStyleSheet(_STYLESHEET)
-        root = QWidget()
-        root.setObjectName("root")
-        self.setCentralWidget(root)
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(24, 20, 24, 20)
-        outer.setSpacing(16)
-        outer.addWidget(self._make_header())
-
-        body = QHBoxLayout()
-        body.setSpacing(18)
-        body.addWidget(self._make_navigation(), 0)
-
-        workspace = QWidget()
-        workspace_layout = QVBoxLayout(workspace)
-        workspace_layout.setContentsMargins(0, 0, 0, 0)
-        workspace_layout.setSpacing(12)
-        workspace_layout.addWidget(self._make_archive_access(), 0)
-
-        self._page_stack = QStackedWidget()
-        self._download_page = self._make_download_page()
-        self._track_plans_page = self._make_track_plans_page()
-        self._organize_page = self._make_organize_page()
-        self._page_stack.addWidget(self._download_page)
-        self._page_stack.addWidget(self._track_plans_page)
-        self._page_stack.addWidget(self._organize_page)
-        workspace_layout.addWidget(self._page_stack, 1)
-        body_widget = QWidget()
-        body_widget.setLayout(body)
-        body.addWidget(workspace, 1)
-
-        self._activity_panel = self._make_activity_panel()
-        self._activity_splitter = QSplitter(Qt.Vertical)
-        self._activity_splitter.addWidget(body_widget)
-        self._activity_splitter.addWidget(self._activity_panel)
-        self._activity_splitter.setStretchFactor(0, 1)
-        self._activity_splitter.setStretchFactor(1, 0)
-        self._activity_splitter.setSizes([520, 190])
-        outer.addWidget(self._activity_splitter, 1)
-
-        self.cookie_edit.textChanged.connect(self._save_settings)
-        self._set_mode("download")
-
-    def _make_header(self) -> QWidget:
-        header = QWidget()
-        header.setObjectName("app_header")
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        mark = QLabel("TA")
-        mark.setObjectName("brand_mark")
-        mark.setAlignment(Qt.AlignCenter)
-        mark.setFixedSize(44, 44)
-        layout.addWidget(mark)
-        title_column = QVBoxLayout()
-        title_column.setSpacing(1)
-        title = QLabel("Trains.com Archive")
-        title.setProperty("role", "app-title")
-        subtitle = QLabel("Magazine and track plan downloader with PDF organizer")
-        subtitle.setProperty("role", "app-subtitle")
-        title_column.addWidget(title)
-        title_column.addWidget(subtitle)
-        layout.addLayout(title_column)
-        layout.addStretch()
-        self._header_status = QLabel("Ready")
-        self._header_status.setObjectName("header_status")
-        self._header_status.setAccessibleName("Job status: Ready")
-        self._header_status.setProperty("state", "ready")
-        layout.addWidget(self._header_status)
-        version = QLabel(f"v{APP_VERSION}")
-        version.setProperty("role", "muted")
-        layout.addWidget(version)
-        return header
-
-    def _make_navigation(self) -> QWidget:
-        rail = QFrame()
-        rail.setObjectName("nav_rail")
-        rail.setFixedWidth(176)
-        layout = QVBoxLayout(rail)
-        layout.setContentsMargins(12, 16, 12, 14)
-        layout.setSpacing(8)
-        heading = QLabel("WORKSPACE")
-        heading.setObjectName("nav_heading")
-        layout.addWidget(heading)
-
-        self._nav_group = QButtonGroup(self)
-        self._nav_group.setExclusive(True)
-        self._download_nav_btn = QToolButton()
-        self._track_plans_nav_btn = QToolButton()
-        self._organize_nav_btn = QToolButton()
-        for button, text, name in (
-            (self._download_nav_btn, "Download", "Download workflow"),
-            (self._track_plans_nav_btn, "Track Plans", "Track plan download workflow"),
-            (self._organize_nav_btn, "Organize", "Organize workflow"),
-        ):
-            button.setObjectName("nav_button")
-            button.setText(text)
-            button.setToolButtonStyle(Qt.ToolButtonTextOnly)
-            button.setCheckable(True)
-            button.setAccessibleName(name)
-            self._nav_group.addButton(button)
-            layout.addWidget(button)
-        self._download_nav_btn.clicked.connect(lambda: self._set_mode("download"))
-        self._track_plans_nav_btn.clicked.connect(
-            lambda: self._set_mode("track_plans")
-        )
-        self._organize_nav_btn.clicked.connect(lambda: self._set_mode("organize"))
-        # Compatibility aliases for integrations and older UI smoke checks.
-        self._dl_mode_btn = self._download_nav_btn
-        self._org_mode_btn = self._organize_nav_btn
-        layout.addStretch()
-        self._activity_nav_btn = QToolButton()
-        self._activity_nav_btn.setObjectName("nav_button")
-        self._activity_nav_btn.setText("Activity")
-        self._activity_nav_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self._activity_nav_btn.setCheckable(True)
-        self._activity_nav_btn.setAccessibleName("Toggle activity panel")
-        self._activity_nav_btn.clicked.connect(self._toggle_activity)
-        layout.addWidget(self._activity_nav_btn)
-        return rail
-
-    def _make_archive_access(self) -> QWidget:
-        card = QFrame()
-        card.setProperty("role", "card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(8)
-        title = QLabel("Archive access")
-        title.setProperty("role", "card-title")
-        layout.addWidget(title)
-        note = QLabel(
-            "An active trains.com subscription is required. Use a saved cookie file and leave the browser visible the first time you sign in."
-        )
-        note.setProperty("role", "muted")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        label = QLabel("Cookie file")
-        label.setProperty("role", "eyebrow")
-        self.cookie_edit = QLineEdit(DEFAULT_COOKIES_FILE)
-        self.cookie_edit.setAccessibleName("Cookie file path")
-        label.setBuddy(self.cookie_edit)
-        browse = QPushButton("Browse…")
-        browse.setAccessibleName("Browse for cookie file")
-        browse.clicked.connect(self._browse_cookies)
-        row.addWidget(label)
-        row.addWidget(self.cookie_edit, 1)
-        row.addWidget(browse)
-        layout.addLayout(row)
-        return card
-
-    @staticmethod
-    def _wrap_page(content: QWidget, object_name: str) -> QScrollArea:
-        scroll = QScrollArea()
-        scroll.setObjectName(object_name)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setWidget(content)
-        return scroll
-
-    def _make_download_page(self) -> QScrollArea:
-        return self._wrap_page(self._make_download_panel(), "download_scroll")
-
-    def _make_track_plans_page(self) -> QScrollArea:
-        return self._wrap_page(
-            self._make_track_plans_panel(), "track_plans_scroll"
-        )
-
-    def _make_organize_page(self) -> QScrollArea:
-        return self._wrap_page(self._make_organize_panel(), "organize_scroll")
-
-    def _make_activity_panel(self) -> QWidget:
-        panel = QFrame()
-        panel.setProperty("role", "card")
-        panel.setMinimumHeight(160)
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(12, 10, 12, 12)
-        layout.setSpacing(7)
-        toolbar = QHBoxLayout()
-        heading = QLabel("Activity")
-        heading.setProperty("role", "card-title")
-        toolbar.addWidget(heading)
-        self.status_label = QLabel("Ready")
-        self.status_label.setProperty("role", "status")
-        toolbar.addWidget(self.status_label)
-        toolbar.addStretch()
-        self.log_filter = QLineEdit()
-        self.log_filter.setPlaceholderText("Filter activity…")
-        self.log_filter.setAccessibleName("Activity filter")
-        self.log_filter.textChanged.connect(self._refresh_log)
-        self.error_badge = QLabel("0 errors")
-        self.error_badge.setProperty("role", "status")
-        self.error_badge.setAccessibleName("Activity error count")
-        self.copy_errors_btn = QPushButton("Copy errors")
-        self.copy_errors_btn.setAccessibleName("Copy activity errors")
-        self.copy_errors_btn.clicked.connect(self._copy_errors)
-        clear_btn = QPushButton("Clear")
-        clear_btn.setAccessibleName("Clear activity log")
-        clear_btn.clicked.connect(self._clear_log)
-        toolbar.addWidget(self.log_filter, 1)
-        toolbar.addWidget(self.error_badge)
-        toolbar.addWidget(self.copy_errors_btn)
-        toolbar.addWidget(clear_btn)
-        layout.addLayout(toolbar)
-
-        progress_row = QHBoxLayout()
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setVisible(False)
-        self.status_label.setMinimumWidth(170)
-        progress_row.addWidget(self.progress_bar, 1)
-        self.magazine_progress_panel = QWidget()
-        self.magazine_progress_layout = QVBoxLayout(self.magazine_progress_panel)
-        self.magazine_progress_layout.setContentsMargins(0, 0, 0, 0)
-        self.magazine_progress_layout.setSpacing(3)
-        self.magazine_progress_panel.setVisible(False)
-        progress_row.addWidget(self.magazine_progress_panel, 1)
-        layout.addLayout(progress_row)
-
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setAccessibleName("Activity log")
-        self.log.setMinimumHeight(72)
-        layout.addWidget(self.log, 1)
-        return panel
-
-    def _set_mode(self, mode: str):
-        index = {"download": 0, "track_plans": 1, "organize": 2}.get(mode, 0)
-        self._page_stack.setCurrentIndex(index)
-        self._download_nav_btn.setChecked(index == 0)
-        self._track_plans_nav_btn.setChecked(index == 1)
-        self._organize_nav_btn.setChecked(index == 2)
-        self._active_mode = mode
-        scroll = self._page_stack.currentWidget()
-        if isinstance(scroll, QScrollArea):
-            scroll.verticalScrollBar().setValue(0)
-
-    def _switch_mode(self, mode: str):
-        self._set_mode(mode)
-
-    def _toggle_activity(self):
-        expanded = not getattr(self, "_activity_expanded", False)
-        self._activity_expanded = expanded
-        self._activity_nav_btn.setChecked(expanded)
-        total = max(self.height() - 170, 420)
-        self._activity_splitter.setSizes(
-            [max(260, total - (330 if expanded else 190)), 330 if expanded else 190]
-        )
-
-    def _set_job_state(self, state: str, detail: str = "") -> None:
-        labels = {
-            "ready": "Ready",
-            "running": "Running",
-            "success": "Complete",
-            "failed": "Failed",
-            "cancelled": "Cancelled",
-            "empty": "No results",
-        }
-        text = labels.get(state, "Ready")
-        if detail:
-            text = f"{text} · {detail}"
-        self._header_status.setText(text)
-        self._header_status.setAccessibleName(f"Job status: {state} — {text}")
-        self.status_label.setText(text)
-        self._header_status.setProperty("state", state)
-        self._header_status.style().unpolish(self._header_status)
-        self._header_status.style().polish(self._header_status)
-
-    def _sync_busy_controls(self, busy: bool) -> None:
-        for control in (
-            *getattr(self, "_download_config_controls", []),
-            *getattr(self, "_track_plans_config_controls", []),
-            *getattr(self, "_org_config_controls", []),
-        ):
-            control.setEnabled(not busy)
-
-    @staticmethod
-    def _make_page_heading(title_text: str, description: str) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(4, 2, 4, 6)
-        layout.setSpacing(3)
-        title = QLabel(title_text)
-        title.setProperty("role", "page-title")
-        subtitle = QLabel(description)
-        subtitle.setProperty("role", "page-description")
-        subtitle.setWordWrap(True)
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        return widget
-
-    @staticmethod
-    def _make_card_title(title_text: str, description: str = "") -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 4)
-        layout.setSpacing(2)
-        title = QLabel(title_text)
-        title.setProperty("role", "card-title")
-        layout.addWidget(title)
-        if description:
-            subtitle = QLabel(description)
-            subtitle.setProperty("role", "muted")
-            subtitle.setWordWrap(True)
-            layout.addWidget(subtitle)
-        return widget
-
-    def _make_path_card(
-        self,
-        label_text: str,
-        helper_text: str,
-        target: QLineEdit,
-        browse_slot,
-    ) -> QFrame:
-        card = QFrame()
-        card.setProperty("role", "card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 13, 16, 13)
-        layout.setSpacing(7)
-        layout.addWidget(self._make_card_title(label_text, helper_text))
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        browse = QPushButton("Browse…")
-        browse.setAccessibleName(f"Browse for {label_text.lower()}")
-        browse.clicked.connect(browse_slot)
-        row.addWidget(target, 1)
-        row.addWidget(browse)
-        layout.addLayout(row)
-        return card
-
-    def _make_magazine_row(self, name: str) -> QFrame:
-        row = QFrame()
-        row.setObjectName("magazine_row")
-        row.setProperty("role", "card")
-        row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(12, 7, 12, 7)
-        row_layout.setSpacing(12)
-        checkbox = QCheckBox(name)
-        checkbox.setChecked(True)
-        checkbox.setAccessibleName(f"Select {name} magazine")
-        checkbox.setToolTip(f"Include {name} in the archive download")
-        checkbox.toggled.connect(self._save_settings)
-        self.mag_chips[name] = checkbox
-        row_layout.addWidget(checkbox, 1)
-        prefix = QLabel(MAGAZINES[name]["prefix"])
-        prefix.setObjectName("magazine_prefix")
-        prefix.setAlignment(Qt.AlignCenter)
-        prefix.setMinimumWidth(42)
-        schedule = QLabel(MAGAZINE_SCHEDULE[name])
-        schedule.setProperty("role", "muted")
-        schedule.setMinimumWidth(126)
-        schedule.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        row_layout.addWidget(prefix)
-        row_layout.addWidget(schedule)
-        return row
-
-    def _select_all_magazines(self):
-        for checkbox in self.mag_chips.values():
-            checkbox.setChecked(True)
-
-    def _clear_all_magazines(self):
-        for checkbox in self.mag_chips.values():
-            checkbox.setChecked(False)
-
-    def _toggle_advanced_options(self, expanded: bool):
-        self._advanced_options_body.setVisible(expanded)
-        self._advanced_options_toggle.setText(
-            "Advanced options  ▾" if expanded else "Advanced options  ▸"
-        )
-
-    def _make_download_panel(self) -> QWidget:
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(4, 4, 4, 12)
-        layout.setSpacing(12)
-        layout.addWidget(self._make_page_heading(
-            "Download magazines",
-            "Choose the publications and archive options to save locally.",
-        ))
-
-        selection = QFrame()
-        selection.setProperty("role", "card")
-        selection_layout = QVBoxLayout(selection)
-        selection_layout.setContentsMargins(16, 13, 16, 13)
-        selection_layout.setSpacing(7)
-        selection_header = QHBoxLayout()
-        selection_header.addWidget(self._make_card_title(
-            "Publications",
-            "Select one or more magazines. Each archive is saved under its prefix.",
-        ), 1)
-        self.select_all_btn = QPushButton("Select all")
-        self.select_all_btn.setAccessibleName("Select all magazines")
-        self.select_all_btn.clicked.connect(self._select_all_magazines)
-        self.clear_all_btn = QPushButton("Clear all")
-        self.clear_all_btn.setAccessibleName("Clear all magazines")
-        self.clear_all_btn.clicked.connect(self._clear_all_magazines)
-        selection_header.addWidget(self.select_all_btn)
-        selection_header.addWidget(self.clear_all_btn)
-        selection_layout.addLayout(selection_header)
-        self.mag_chips = {}
-        self.magazine_rows = {}
-        for name in MAGAZINES:
-            row = self._make_magazine_row(name)
-            self.magazine_rows[name] = row
-            selection_layout.addWidget(row)
-        layout.addWidget(selection)
-
-        self.dir_edit = QLineEdit(str(Path.home() / "Downloads" / "TrainsMagazines"))
-        self.dir_edit.setAccessibleName("Save location folder")
-        self.dir_edit.setPlaceholderText("Choose a folder for downloaded magazines")
-        layout.addWidget(self._make_path_card(
-            "Save location",
-            "PDFs are organized into magazine and year folders after download.",
-            self.dir_edit,
-            self._browse_dir,
-        ))
-
-        advanced = QFrame()
-        advanced.setProperty("role", "card")
-        advanced_layout = QVBoxLayout(advanced)
-        advanced_layout.setContentsMargins(16, 10, 16, 12)
-        advanced_layout.setSpacing(6)
-        self._advanced_options_toggle = QToolButton()
-        self._advanced_options_toggle.setText("Advanced options  ▾")
-        self._advanced_options_toggle.setCheckable(True)
-        self._advanced_options_toggle.setChecked(True)
-        self._advanced_options_toggle.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self._advanced_options_toggle.setAccessibleName("Toggle advanced download options")
-        self._advanced_options_toggle.toggled.connect(self._toggle_advanced_options)
-        advanced_layout.addWidget(self._advanced_options_toggle)
-        self._advanced_options_body = QWidget()
-        options_layout = QVBoxLayout(self._advanced_options_body)
-        options_layout.setContentsMargins(0, 2, 0, 0)
-        options_layout.setSpacing(2)
-        self.specials_cb = QCheckBox("Include special issues")
-        self.specials_cb.setChecked(True)
-        self.specials_cb.setAccessibleName("Include special issues")
-        self.test_cb = QCheckBox("Test mode: scan only the first few archive pages")
-        self.test_cb.setAccessibleName("Test mode")
-        self.headless_cb = QCheckBox("Hide download browser")
-        self.headless_cb.setAccessibleName("Hide download browser")
-        self.headless_cb.setToolTip("Requires a valid saved cookie file.")
-        for checkbox in (self.specials_cb, self.test_cb, self.headless_cb):
-            checkbox.stateChanged.connect(self._save_settings)
-            options_layout.addWidget(checkbox)
-        order_row = QHBoxLayout()
-        order_label = QLabel("Issue order")
-        order_label.setProperty("role", "muted")
-        self.sort_combo = QComboBox()
-        self.sort_combo.addItems(["Newest first", "Oldest first"])
-        self.sort_combo.setAccessibleName("Issue order")
-        self.sort_combo.setMinimumWidth(150)
-        self.sort_combo.currentIndexChanged.connect(self._save_settings)
-        order_row.addWidget(order_label)
-        order_row.addWidget(self.sort_combo)
-        order_row.addStretch()
-        options_layout.addLayout(order_row)
-        advanced_layout.addWidget(self._advanced_options_body)
-        layout.addWidget(advanced)
-
-        self.download_validation = QLabel("")
-        self.download_validation.setProperty("role", "status")
-        self.download_validation.setAccessibleName("Download validation message")
-        self.download_validation.setWordWrap(True)
-        layout.addWidget(self.download_validation)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.start_btn = QPushButton("Start download")
-        self.start_btn.setProperty("role", "primary")
-        self.start_btn.setAccessibleName("Start download")
-        self.start_btn.clicked.connect(self._start_download)
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setProperty("role", "danger")
-        self.stop_btn.setAccessibleName("Stop download")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self._stop_download)
-        self._clear_btn = QPushButton("Clear cache")
-        self._clear_btn.setAccessibleName("Clear download cache")
-        self._clear_btn.clicked.connect(self._clear_progress)
-        actions.addWidget(self.start_btn, 2)
-        actions.addWidget(self.stop_btn, 1)
-        actions.addWidget(self._clear_btn, 1)
-        layout.addLayout(actions)
-        self.dir_edit.textChanged.connect(self._save_settings)
-        self._download_config_controls = [
-            *self.mag_chips.values(),
-            self.select_all_btn,
-            self.clear_all_btn,
-            self.dir_edit,
-            self._advanced_options_toggle,
-            self.specials_cb,
-            self.test_cb,
-            self.headless_cb,
-            self.sort_combo,
-            self._clear_btn,
-        ]
-        return content
-
-    def _make_organize_panel(self) -> QWidget:
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(4, 4, 4, 12)
-        layout.setSpacing(12)
-        layout.addWidget(self._make_page_heading(
-            "Organize your PDFs",
-            "Rename, sort, validate, and report on an existing PDF folder.",
-        ))
-
-        self.src_edit = QLineEdit()
-        self.src_edit.setPlaceholderText("Folder containing PDFs to organize")
-        self.src_edit.setAccessibleName("Source folder")
-        layout.addWidget(self._make_path_card(
-            "Source folder",
-            "Choose the folder that contains the PDFs you want to inspect.",
-            self.src_edit,
-            lambda: self._pick_dir(self.src_edit),
-        ))
-
-        self.dst_edit = QLineEdit()
-        self.dst_edit.setPlaceholderText("Organized output folder")
-        self.dst_edit.setAccessibleName("Destination folder")
-        layout.addWidget(self._make_path_card(
-            "Destination folder",
-            "The destination may be the same as the source folder.",
-            self.dst_edit,
-            lambda: self._pick_dir(self.dst_edit),
-        ))
-
-        identification = QFrame()
-        identification.setProperty("role", "card")
-        identification_layout = QVBoxLayout(identification)
-        identification_layout.setContentsMargins(16, 13, 16, 13)
-        identification_layout.setSpacing(6)
-        identification_layout.addWidget(self._make_card_title(
-            "Magazine identification",
-            "Use Auto-detect unless filenames do not identify the publication.",
-        ))
-        self.prefix_combo = QComboBox()
-        self.prefix_combo.addItem("Auto-detect")
-        for info in MAGAZINES.values():
-            self.prefix_combo.addItem(info["prefix"])
-        self.prefix_combo.setAccessibleName("Magazine prefix")
-        self.prefix_combo.setMinimumWidth(180)
-        identification_layout.addWidget(self.prefix_combo)
-        layout.addWidget(identification)
-
-        browser_options = QFrame()
-        browser_options.setProperty("role", "card")
-        browser_options_layout = QVBoxLayout(browser_options)
-        browser_options_layout.setContentsMargins(16, 12, 16, 12)
-        browser_options_layout.setSpacing(5)
-        browser_options_layout.addWidget(self._make_card_title(
-            "Missing-issue browser",
-            "Keep the browser visible while signing in; hide it only after the cookie file is saved.",
-        ))
-        self.org_headless_cb = QCheckBox("Hide browser for missing-issue downloads")
-        self.org_headless_cb.setAccessibleName("Hide browser for missing-issue downloads")
-        self.org_headless_cb.stateChanged.connect(self._save_settings)
-        browser_options_layout.addWidget(self.org_headless_cb)
-        layout.addWidget(browser_options)
-
-        self._organize_summary = QFrame()
-        self._organize_summary.setProperty("role", "card")
-        self._organize_summary.setVisible(False)
-        summary_layout = QVBoxLayout(self._organize_summary)
-        summary_layout.setContentsMargins(16, 13, 16, 13)
-        summary_layout.setSpacing(8)
-        summary_layout.addWidget(self._make_card_title(
-            "Organization results",
-            "Review the counts before downloading any missing issues.",
-        ))
-        tile_grid = QGridLayout()
-        tile_grid.setHorizontalSpacing(8)
-        tile_grid.setVerticalSpacing(8)
-        self._organize_summary_tiles = {}
-        tile_labels = (
-            "Moved", "Already correct", "Unrecognized",
-            "Corrupt", "Conflicts", "Metadata updated",
-        )
-        for index, label_text in enumerate(tile_labels):
-            tile = QFrame()
-            tile.setProperty("role", "card")
-            tile_layout = QVBoxLayout(tile)
-            tile_layout.setContentsMargins(10, 8, 10, 8)
-            value = QLabel("0")
-            value.setObjectName("summary_value")
-            value.setAlignment(Qt.AlignCenter)
-            caption = QLabel(label_text)
-            caption.setProperty("role", "muted")
-            caption.setAlignment(Qt.AlignCenter)
-            tile_layout.addWidget(value)
-            tile_layout.addWidget(caption)
-            self._organize_summary_tiles[label_text] = value
-            tile_grid.addWidget(tile, index // 3, index % 3)
-        summary_layout.addLayout(tile_grid)
-        self._missing_summary = QLabel("No downloadable missing issues identified.")
-        self._missing_summary.setProperty("role", "status")
-        self._missing_summary.setWordWrap(True)
-        summary_layout.addWidget(self._missing_summary)
-        layout.addWidget(self._organize_summary)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.org_btn = QPushButton("Organize PDFs")
-        self.org_btn.setProperty("role", "primary")
-        self.org_btn.setAccessibleName("Organize PDFs")
-        self.org_btn.clicked.connect(self._run_organize)
-        self.dl_missing_btn = QPushButton("Download missing issues")
-        self.dl_missing_btn.setAccessibleName("Download missing issues")
-        self.dl_missing_btn.setEnabled(False)
-        self.dl_missing_btn.clicked.connect(self._start_missing_download)
-        self.dl_missing_stop_btn = QPushButton("Stop")
-        self.dl_missing_stop_btn.setProperty("role", "danger")
-        self.dl_missing_stop_btn.setAccessibleName("Stop missing-issue download")
-        self.dl_missing_stop_btn.setEnabled(False)
-        self.dl_missing_stop_btn.clicked.connect(self._stop_missing_download)
-        actions.addWidget(self.org_btn, 2)
-        actions.addWidget(self.dl_missing_btn, 2)
-        actions.addWidget(self.dl_missing_stop_btn, 1)
-        layout.addLayout(actions)
-
-        self.src_edit.textChanged.connect(self._save_settings)
-        self.dst_edit.textChanged.connect(self._save_settings)
-        self.prefix_combo.currentIndexChanged.connect(self._save_settings)
-        self._org_config_controls = [
-            self.src_edit,
-            self.dst_edit,
-            self.prefix_combo,
-            self.org_headless_cb,
-        ]
-        return content
-
-    def _render_organize_summary(self, summary: OrganizeSummary) -> None:
-        values = {
-            "Moved": summary.moved,
-            "Already correct": summary.already_correct,
-            "Unrecognized": summary.unrecognized,
-            "Corrupt": summary.corrupt,
-            "Conflicts": summary.conflicts,
-            "Metadata updated": summary.metadata_stamped,
-        }
-        for label, value in values.items():
-            self._organize_summary_tiles[label].setText(str(value))
-        self._organize_summary.show()
-        self._org_prefix, self._missing_by_year = _missing_download_selection(summary)
-        missing_count = sum(len(months) for months in self._missing_by_year.values())
-        if missing_count and self._org_prefix:
-            self._missing_summary.setText(
-                f"{missing_count} missing issue(s) identified for {self._org_prefix}."
-            )
-            self.dl_missing_btn.setEnabled(True)
-        else:
-            self._missing_summary.setText("No downloadable missing issues identified.")
-            self.dl_missing_btn.setEnabled(False)
-
-    # -- Helpers --------------------------------------------------------------
-    @staticmethod
-    def _disconnect_worker(worker) -> None:
-        """Disconnect all signals from a worker so stale callbacks never fire."""
-        if worker is None:
-            return
-        for attr in ("log", "progress", "magazine_progress", "status_msg", "error", "finished"):
-            sig = getattr(worker.signals, attr, None)
-            if sig is not None:
-                try:
-                    sig.disconnect()
-                except TypeError:
-                    pass  # not connected — harmless
-
-    # -- Slots ----------------------------------------------------------------
-    def _pick_dir(self, target: QLineEdit):
-        d = QFileDialog.getExistingDirectory(self, "Select folder")
-        if d:
-            target.setText(d)
-
-    def _browse_dir(self):
-        self._pick_dir(self.dir_edit)
-
-    def _browse_cookies(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select cookie file", "",
-            "Cookie files (*.json);;All files (*)"
-        )
-        if path:
-            self.cookie_edit.setText(path)
-
-    def _clear_progress(self):
-        removed = []
-        for path in (PROGRESS_FILE, SPECIAL_ISSUES_FILE):
-            if os.path.exists(path):
-                os.remove(path)
-                removed.append(os.path.basename(path))
-        if removed:
-            self._log("Cache cleared: " + ", ".join(removed))
-        else:
-            self._log("No download cache files found.")
-
-    @staticmethod
-    def _colorize(line: str) -> str:
-        """Return an HTML-colored version of a log line."""
-        esc = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        if MainWindow._is_error_line(line):
-            color = "#f38ba8"
-        elif "[corrupt]" in line:
-            color = "#fab387"
-        elif line.startswith("  [skip]") or line.startswith("[skip]") \
-                or line.startswith("  [exists]") or line.startswith("[exists]"):
-            color = "#45475a"
-        elif " → " in line or "Downloaded:" in line:
-            color = "#a6e3a1"
-        else:
-            color = "#a6adc8"
-        return f'<span style="color:{color}">{esc}</span>'
-
-    @staticmethod
-    def _is_error_line(line: str) -> bool:
-        upper = line.upper()
-        return "FAILED" in upper or "ERROR:" in upper or upper.startswith("ERROR")
-
-    def _update_error_badge(self) -> None:
-        count = sum(1 for line in self._raw_log_lines if self._is_error_line(line))
-        self.error_badge.setText(f"{count} error" if count == 1 else f"{count} errors")
-
-    def _refresh_log(self) -> None:
-        query = self.log_filter.text().strip().lower()
-        lines = [
-            line for line in self._raw_log_lines
-            if not query or query in line.lower()
-        ]
-        self.log.setHtml("\n".join(self._colorize(line) for line in lines))
-        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
-
-    def _copy_errors(self) -> None:
-        errors = [line for line in self._raw_log_lines if self._is_error_line(line)]
-        QApplication.clipboard().setText("\n".join(errors))
-
-    def _clear_log(self) -> None:
-        self._raw_log_lines.clear()
-        self._update_error_badge()
-        self._refresh_log()
-
-    def _reset_magazine_progress(self) -> None:
-        while self.magazine_progress_layout.count():
-            item = self.magazine_progress_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self._magazine_progress_rows.clear()
-        self.magazine_progress_panel.setVisible(False)
-
-    def _update_magazine_progress(self, name: str, done: int, total: int) -> None:
-        row_data = self._magazine_progress_rows.get(name)
-        if row_data is None:
-            row = QWidget(self.magazine_progress_panel)
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-            row_layout.setSpacing(6)
-            label = QLabel(name)
-            label.setProperty("role", "muted")
-            bar = QProgressBar()
-            bar.setAccessibleName(f"{name} download progress")
-            count = QLabel("0 / 0")
-            count.setProperty("role", "status")
-            count.setMinimumWidth(48)
-            row_layout.addWidget(label)
-            row_layout.addWidget(bar, 1)
-            row_layout.addWidget(count)
-            self.magazine_progress_layout.addWidget(row)
-            row_data = (row, bar, count)
-            self._magazine_progress_rows[name] = row_data
-        row, bar, count = row_data
-        bar.setMaximum(max(1, total))
-        bar.setValue(max(0, min(done, total)))
-        count.setText(f"{done} / {total}")
-        row.setVisible(True)
-        self.magazine_progress_panel.setVisible(True)
-
-    def _log(self, msg: str) -> None:
-        self._raw_log_lines.append(msg)
-        self._update_error_badge()
-        self._refresh_log()
-
-    def _start_track_plan_download(self):
-        if self._track_plan_worker is not None and self._track_plan_worker.isRunning():
-            return
-        active_workers = (
-            self.worker,
-            self._missing_worker,
-            self._org_worker,
-        )
-        if any(worker is not None and worker.isRunning() for worker in active_workers):
-            QMessageBox.information(
-                self,
-                "Task in progress",
-                "Wait for the current task to finish before starting a track plan download.",
-            )
-            return
-
-        destination_dir = self.track_plans_folder_edit.text().strip()
-        if not destination_dir:
-            self.track_plans_validation.setText("Choose a folder to continue.")
-            QMessageBox.warning(
-                self, "No folder", "Please choose a track plans folder."
-            )
-            return
-        self.track_plans_validation.clear()
-        cookies_path = self.cookie_edit.text().strip() or DEFAULT_COOKIES_FILE
-
-        self.track_plans_start_btn.setEnabled(False)
-        self.track_plans_stop_btn.setEnabled(True)
-        self.start_btn.setEnabled(False)
-        self.org_btn.setEnabled(False)
-        self.dl_missing_btn.setEnabled(False)
-        self._sync_busy_controls(True)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setMaximum(1)
-        self.progress_bar.setVisible(True)
-        self._set_job_state("running", "Track plan database")
-        self._tray.setToolTip("Trains Downloader — Track plans starting…")
-
-        self._disconnect_worker(self._track_plan_worker)
-        self._track_plan_worker = TrackPlanWorker(
-            destination_dir=destination_dir,
-            cookies_path=cookies_path,
-        )
-        self._track_plan_worker.signals.log.connect(self._log)
-        self._track_plan_worker.signals.progress.connect(
-            self._update_track_plan_progress
-        )
-        self._track_plan_worker.signals.status_msg.connect(self.status_label.setText)
-        self._track_plan_worker.signals.error.connect(self._on_error)
-        self._track_plan_worker.signals.finished.connect(
-            self._on_track_plans_finished
-        )
-        self._track_plan_worker.start()
-
-    def _stop_track_plan_download(self):
-        if self._track_plan_worker is not None and self._track_plan_worker.isRunning():
-            self._track_plan_worker.stop()
-            self._log("Track plan stop requested — finishing the current request…")
-            self._set_job_state("running", "Stop requested")
-        self.track_plans_stop_btn.setEnabled(False)
-
-    def _update_track_plan_progress(self, current: int, total: int):
-        if total > 0:
-            self.progress_bar.setMaximum(total)
-            self.progress_bar.setValue(current)
-            self._tray.setToolTip(
-                f"Trains Downloader — {current} / {total} track plans…"
-            )
-
-    def _on_track_plans_finished(self):
-        self.track_plans_start_btn.setEnabled(True)
-        self.track_plans_stop_btn.setEnabled(False)
-        self.start_btn.setEnabled(True)
-        self.org_btn.setEnabled(True)
-        has_missing = bool(self._missing_by_year) and self._org_prefix and \
-                      _archive_url_for_prefix(self._org_prefix) is not None
-        self.dl_missing_btn.setEnabled(has_missing)
-        self._sync_busy_controls(False)
-        self.progress_bar.setVisible(False)
-
-        outcome = getattr(self._track_plan_worker, "outcome", OUTCOME_FAILED)
-        label = {
-            OUTCOME_SUCCESS: "Track plans complete",
-            OUTCOME_CANCELLED: "Track plan download cancelled",
-            OUTCOME_NO_RESULTS: "No track plans found",
-            OUTCOME_FAILED: "Track plan download failed",
-        }.get(outcome, "Track plan download failed")
-        state = {
-            OUTCOME_SUCCESS: "success",
-            OUTCOME_CANCELLED: "cancelled",
-            OUTCOME_NO_RESULTS: "empty",
-            OUTCOME_FAILED: "failed",
-        }.get(outcome, "failed")
-        self._log(f"--- {label} ---")
-        self._set_job_state(state, label)
-        self._tray.setToolTip("Trains Downloader — Idle")
-
-    def _start_download(self):
-        if self.worker is not None and self.worker.isRunning():
-            return
-        if self._track_plan_worker is not None and self._track_plan_worker.isRunning():
-            return
-
-        magazines = [n for n, btn in self.mag_chips.items() if btn.isChecked()]
-        if not magazines:
-            self.download_validation.setText("Select at least one magazine to continue.")
-            QMessageBox.warning(self, "Nothing selected", "Select at least one magazine.")
-            return
-
-        base_dir = self.dir_edit.text().strip()
-        if not base_dir:
-            self.download_validation.setText("Choose a save location to continue.")
-            QMessageBox.warning(self, "No folder", "Please choose a save location.")
-            return
-        self.download_validation.clear()
-
-        cookies  = self.cookie_edit.text().strip() or None
-        headless = self.headless_cb.isChecked()
-        test     = self.test_cb.isChecked()
-        newest   = self.sort_combo.currentText() == "Newest first"
-        specials = self.specials_cb.isChecked()
-
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self._sync_busy_controls(True)
-        self._reset_magazine_progress()
-        self.progress_bar.setValue(0)
-        self.progress_bar.setMaximum(1)
-        self.progress_bar.setVisible(True)
-        self._set_job_state("running", "Starting…")
-
-        self._disconnect_worker(self.worker)
-        self.worker = DownloadWorker(magazines, base_dir, headless, test, cookies, newest,
-                                     include_specials=specials)
-        self.worker.signals.log.connect(self._log)
-        self.worker.signals.progress.connect(self._update_progress)
-        self.worker.signals.magazine_progress.connect(self._update_magazine_progress)
-        self.worker.signals.status_msg.connect(self.status_label.setText)
-        self.worker.signals.error.connect(self._on_error)
-        self.worker.signals.finished.connect(self._on_finished)
-        self.worker.start()
-
-    def _stop_download(self):
-        if self.worker:
-            self.worker.stop()
-            self._log("Stop requested — waiting for current issue to finish…")
-            self._set_job_state("running", "Stop requested")
-        self.stop_btn.setEnabled(False)
-
-    def _update_progress(self, current: int, total: int):
-        if total > 0:
-            self.progress_bar.setMaximum(total)
-            self.progress_bar.setValue(current)
-            self._set_job_state("running", f"{current} / {total} issues")
-            self._tray.setToolTip(f"Trains Downloader — {current} / {total} downloading…")
-
-    def _on_error(self, msg: str):
-        self._log(f"ERROR: {msg}")
-        self._set_job_state("failed", msg)
-        QMessageBox.critical(self, "Error", msg)
-
-    def _on_finished(self):
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self._sync_busy_controls(False)
-        self.progress_bar.setVisible(False)
-        self.magazine_progress_panel.setVisible(False)
-        outcome = getattr(self.worker, "outcome", OUTCOME_FAILED)
-        label = {
-            OUTCOME_SUCCESS: "Done",
-            OUTCOME_CANCELLED: "Cancelled",
-            OUTCOME_NO_RESULTS: "No issues found",
-            OUTCOME_FAILED: "Failed",
-        }.get(outcome, "Failed")
-        self._log(f"--- {label} ---")
-        state = {
-            OUTCOME_SUCCESS: "success",
-            OUTCOME_CANCELLED: "cancelled",
-            OUTCOME_NO_RESULTS: "empty",
-            OUTCOME_FAILED: "failed",
-        }.get(outcome, "failed")
-        self._set_job_state(state, label)
-        self._tray.setToolTip("Trains Downloader — Idle")
-
-    def _setup_tray(self):
-        QApplication.instance().setQuitOnLastWindowClosed(False)
-        icon = self.windowIcon()
-        if icon.isNull():
-            icon = self.style().standardIcon(
-                __import__("PyQt5.QtWidgets", fromlist=["QStyle"]).QStyle.SP_DriveNetIcon
-            )
-        self._tray = QSystemTrayIcon(icon, self)
-        menu = QMenu()
-        menu.addAction("Show Window", self.show)
-        menu.addAction("Quit", QApplication.instance().quit)
-        self._tray.setContextMenu(menu)
-        self._tray.activated.connect(self._on_tray_activated)
-        self._tray.setToolTip("Trains Downloader — Idle")
-        self._tray.show()
-
-    def _on_tray_activated(self, reason):
-        if reason == QSystemTrayIcon.DoubleClick:
-            self.show()
-            self.activateWindow()
-
-    def closeEvent(self, event):
-        running = (
-            (self.worker is not None and self.worker.isRunning())
-            or (self._track_plan_worker is not None and self._track_plan_worker.isRunning())
-            or (self._missing_worker is not None and self._missing_worker.isRunning())
-        )
-        if not running:
-            event.accept()
-            return
-        event.ignore()
-        dlg = QMessageBox(self)
-        dlg.setWindowTitle("Download in progress")
-        dlg.setText("A download is running. What would you like to do?")
-        minimize_btn = dlg.addButton("Minimize to Tray", QMessageBox.AcceptRole)
-        stop_btn     = dlg.addButton("Stop & Quit",      QMessageBox.DestructiveRole)
-        dlg.addButton("Cancel",                          QMessageBox.RejectRole)
-        dlg.exec_()
-        clicked = dlg.clickedButton()
-        if clicked is minimize_btn:
-            self.hide()
-        elif clicked is stop_btn:
-            for w in (self.worker, self._track_plan_worker, self._missing_worker):
-                if w is not None and w.isRunning():
-                    w.stop()
-            QApplication.instance().quit()
-
-    def _load_settings(self):
-        s = load_settings()
-        if "base_dir" in s:
-            self.dir_edit.setText(s["base_dir"])
-        if "track_plans_dir" in s:
-            self.track_plans_folder_edit.setText(s["track_plans_dir"])
-        if "cookies_path" in s:
-            self.cookie_edit.setText(s["cookies_path"])
-        if "headless" in s:
-            self.headless_cb.setChecked(s["headless"])
-        if "test_mode" in s:
-            self.test_cb.setChecked(s["test_mode"])
-        if "newest_first" in s:
-            self.sort_combo.setCurrentIndex(0 if s["newest_first"] else 1)
-        if "include_specials" in s:
-            self.specials_cb.setChecked(s["include_specials"])
-        if "selected_magazines" in s:
-            sel = set(s["selected_magazines"])
-            for name, btn in self.mag_chips.items():
-                btn.setChecked(name in sel)
-        if "org_src" in s:
-            self.src_edit.setText(s["org_src"])
-        if "org_dst" in s:
-            self.dst_edit.setText(s["org_dst"])
-        if "org_prefix" in s:
-            idx = self.prefix_combo.findText(s["org_prefix"])
-            if idx >= 0:
-                self.prefix_combo.setCurrentIndex(idx)
-        if "org_headless" in s:
-            self.org_headless_cb.setChecked(s["org_headless"])
-
-    def _save_settings(self):
-        save_settings({
-            "base_dir":           self.dir_edit.text(),
-            "track_plans_dir":    self.track_plans_folder_edit.text(),
-            "cookies_path":       self.cookie_edit.text(),
-            "headless":           self.headless_cb.isChecked(),
-            "test_mode":          self.test_cb.isChecked(),
-            "newest_first":       self.sort_combo.currentText() == "Newest first",
-            "include_specials":   self.specials_cb.isChecked(),
-            "selected_magazines": [n for n, btn in self.mag_chips.items() if btn.isChecked()],
-            "org_src":            self.src_edit.text(),
-            "org_dst":            self.dst_edit.text(),
-            "org_prefix":         self.prefix_combo.currentText(),
-            "org_headless":       self.org_headless_cb.isChecked(),
-        })
-
-    def _run_organize(self):
-        if self._org_worker is not None and self._org_worker.isRunning():
-            return
-        if self._track_plan_worker is not None and self._track_plan_worker.isRunning():
-            return
-
-        src = self.src_edit.text().strip()
-        dst = self.dst_edit.text().strip()
-        if not src or not dst:
-            QMessageBox.warning(self, "Missing folders", "Select both source and destination folders.")
-            return
-        pfx_text = self.prefix_combo.currentText()
-        hint = None if pfx_text == "Auto-detect" else pfx_text
-
-        self._clear_log()
-        self._reset_magazine_progress()
-        self._organize_summary.hide()
-        self._missing_summary.setText("Results will appear here after organizing.")
-        self._log(f"Organizing PDFs from: {src}")
-        self._log(f"                  to: {dst}\n")
-
-        self.org_btn.setEnabled(False)
-        self.dl_missing_btn.setEnabled(False)
-        self._sync_busy_controls(True)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setVisible(True)
-        self._set_job_state("running", "Organizing PDFs")
-
-        self._org_hint = hint
-        self._org_dst  = dst
-        self._disconnect_worker(self._org_worker)
-        self._org_worker = OrganizeWorker(src, dst, hint)
-        self._org_worker.signals.log.connect(self._log)
-        self._org_worker.signals.progress.connect(self._update_org_progress)
-        self._org_worker.signals.error.connect(
-            lambda msg: QMessageBox.critical(self, "Organize error", msg)
-        )
-        self._org_worker.signals.finished.connect(self._on_organize_finished)
-        self._org_worker.start()
-
-    def _on_organize_finished(self):
-        self.org_btn.setEnabled(True)
-        self._sync_busy_controls(False)
-        self.progress_bar.setVisible(False)
-
-        if self._org_worker.result is None:
-            self._set_job_state("failed", "Organizer did not return a result")
-            return
-        summary = self._org_worker.result
-
-        self._log(
-            f"\n-- {summary.moved} moved, {summary.already_correct} already correct, "
-            f"{summary.unrecognized} unrecognized, {summary.corrupt} corrupt, "
-            f"{summary.conflicts} conflicts, {summary.metadata_stamped} metadata updated --"
-        )
-        for line in summary.report:
-            self._log(line)
-
-        self._render_organize_summary(summary)
-        self._set_job_state("success", "Organization complete")
-
-        has_missing = bool(self._missing_by_year) and self._org_prefix and \
-                      _archive_url_for_prefix(self._org_prefix) is not None
-        self.dl_missing_btn.setEnabled(has_missing)
-        if has_missing:
-            total = sum(len(v) for v in self._missing_by_year.values())
-            self._log(f"\n{total} missing issue(s) found — click 'Download Missing' to fetch them.")
-        elif len(summary.missing_by_prefix_year) > 1 and any(
-            any(months for months in by_year.values())
-            for by_year in summary.missing_by_prefix_year.values()
-        ):
-            self._log(
-                "\nMultiple publications found; review each report separately before "
-                "using Download Missing for one magazine."
-            )
-
-    def _start_missing_download(self):
-        if self._missing_worker is not None and self._missing_worker.isRunning():
-            return
-        if self._track_plan_worker is not None and self._track_plan_worker.isRunning():
-            return
-
-        dst = self.dst_edit.text().strip()
-        if not dst or not self._org_prefix:
-            return
-        archive_url = _archive_url_for_prefix(self._org_prefix)
-        if not archive_url:
-            QMessageBox.warning(self, "Unknown magazine",
-                                f"No archive URL found for prefix '{self._org_prefix}'.")
-            return
-
-        cookies  = self.cookie_edit.text().strip() or DEFAULT_COOKIES_FILE
-        headless = self.org_headless_cb.isChecked()
-
-        self.dl_missing_btn.setEnabled(False)
-        self.dl_missing_stop_btn.setEnabled(True)
-        self._sync_busy_controls(True)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        self._set_job_state("running", "Searching for missing issues")
-
-        self._disconnect_worker(self._missing_worker)
-        self._missing_worker = MissingIssuesWorker(
-            prefix=self._org_prefix,
-            archive_url=archive_url,
-            missing_by_year=self._missing_by_year,
-            dest_dir=dst,
-            cookies_path=cookies,
-            headless=headless,
-        )
-        self._missing_worker.signals.log.connect(self._log)
-        self._missing_worker.signals.progress.connect(self._update_org_progress)
-        self._missing_worker.signals.error.connect(
-            lambda msg: QMessageBox.critical(self, "Error", msg)
-        )
-        self._missing_worker.signals.finished.connect(self._on_missing_finished)
-        self._missing_worker.start()
-
-    def _stop_missing_download(self):
-        if self._missing_worker is not None and self._missing_worker.isRunning():
-            self._missing_worker.stop()
-            self._log("Stop requested…")
-            self._set_job_state("running", "Stop requested")
-        self.dl_missing_stop_btn.setEnabled(False)
-
-    def _update_org_progress(self, current: int, total: int):
-        if total > 0:
-            self.progress_bar.setMaximum(total)
-            self.progress_bar.setValue(current)
-
-    def _on_missing_finished(self):
-        has_missing = bool(self._missing_by_year) and self._org_prefix and \
-                      _archive_url_for_prefix(self._org_prefix) is not None
-        self.dl_missing_btn.setEnabled(has_missing)
-        self.dl_missing_stop_btn.setEnabled(False)
-        self.progress_bar.setVisible(False)
-        outcome = getattr(self._missing_worker, "outcome", OUTCOME_FAILED)
-        label = {
-            OUTCOME_SUCCESS: "Download complete",
-            OUTCOME_CANCELLED: "Download cancelled",
-            OUTCOME_NO_RESULTS: "No missing issues found",
-            OUTCOME_FAILED: "Download failed",
-        }.get(outcome, "Download failed")
-        self._log(f"--- {label} ---")
-        state = {
-            OUTCOME_SUCCESS: "success",
-            OUTCOME_CANCELLED: "cancelled",
-            OUTCOME_NO_RESULTS: "empty",
-            OUTCOME_FAILED: "failed",
-        }.get(outcome, "failed")
-        self._set_job_state(state, label)
-        self._sync_busy_controls(False)
-
-
-# ------------------------------------------------------------------------------
-# Entry point
-# ------------------------------------------------------------------------------
-def main():
-    import traceback
-    try:
-        app = QApplication(sys.argv)
-        app.setStyle("Fusion")
-        win = MainWindow()
-        win.show()
-        sys.exit(app.exec_())
-    except Exception:
-        err = traceback.format_exc()
-        # Write crash to file so it isn't lost when the window closes
-        crash_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crash.log")
-        with open(crash_path, "w") as f:
-            f.write(err)
-        print(err, file=sys.stderr)
-        raise
-
-
+# The supported desktop entry point is Tauri. Keep this module importable for
+# worker_main, archive repair tools and existing Python integrations.
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Open Trains.com Archive, or run npm run tauri -- dev from desktop-ui. See README.md for worker setup.")

@@ -61,7 +61,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 \
             libdbus-1-dev libxcb-xinerama0 libxcb-cursor0 libxcb1 libx11-xcb1 \
-            libxkbcommon-x11-0 libgl1 libegl1
+            libxkbcommon-x11-0 libgl1 libegl1 xvfb xauth
       - name: Install Python dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: Install frontend dependencies
@@ -99,7 +99,7 @@ jobs:
           --name TrainsDownloaderWorker
           --distpath build/pyinstaller-dist --workpath build/pyinstaller-work
           --specpath build/pyinstaller-spec
-          --collect-all PyQt5 --collect-all selenium --collect-all pypdf
+          --hidden-import PyQt5.QtCore --collect-all selenium --collect-all pypdf
           --hidden-import requests --hidden-import trains_app worker_main.py
       - name: Set bundled worker path
         shell: bash
@@ -115,6 +115,8 @@ jobs:
           PY
       - name: Smoke-test packaged Python worker
         run: python scripts/smoke_test_worker.py
+      - name: Verify embedded worker and saved library history
+        run: cargo test --locked --manifest-path rust-ui/Cargo.toml --test library_tests -- --ignored
       - name: Build desktop packages
         working-directory: desktop-ui
         run: npm run tauri -- build --bundles ${{ matrix.bundles }}
@@ -132,6 +134,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/verify-desktop-release.ps1 -ExecutablePath dist/release/TrainsDownloader-windows.exe
+      - name: Verify packaged Windows frontend
+        if: runner.os == 'Windows'
+        run: python scripts/smoke_test_desktop.py dist/release/TrainsDownloader-windows.exe
+      - name: Verify packaged Linux frontend
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python scripts/smoke_test_desktop.py dist/release/TrainsDownloader-linux.AppImage
+      - name: Verify packaged macOS frontend
+        if: runner.os == 'macOS'
+        run: python scripts/smoke_test_desktop.py build/cargo-target/release/bundle/macos/*.app
       - name: Save platform packages
         uses: actions/upload-artifact@v7
         with:

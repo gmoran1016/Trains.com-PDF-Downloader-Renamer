@@ -112,6 +112,7 @@ def test_fetch_pdf_uses_issue_page_for_name_and_metadata(monkeypatch, tmp_path):
     import requests
     import trains_app
 
+    monkeypatch.setenv("TRAINS_MEDIA_HOSTS", "cdn.example")
     issue_url = "https://www.trains.com/mrr/magazine/january-2024/"
     pdf_bytes = _make_valid_pdf_bytes()
     raw_dir = tmp_path / "raw"
@@ -119,6 +120,8 @@ def test_fetch_pdf_uses_issue_page_for_name_and_metadata(monkeypatch, tmp_path):
     raw_dir.mkdir()
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self):
             pass
 
@@ -162,7 +165,7 @@ def test_issue_already_on_disk_finds_legacy_root_level_issue_file(tmp_path):
 
     destination = tmp_path / "MRR"
     destination.mkdir()
-    (destination / "MRR-01-January-2024.pdf").write_bytes(b"previous download")
+    (destination / "MRR-01-January-2024.pdf").write_bytes(_make_valid_pdf_bytes())
 
     assert issue_already_on_disk(
         "https://www.trains.com/mrr/magazine/january-2024/",
@@ -661,7 +664,7 @@ def test_stale_completion_is_retained_when_issue_pdf_exists(tmp_path):
     destination = tmp_path / "TRN"
     issue_folder = destination / "2026"
     issue_folder.mkdir(parents=True)
-    (issue_folder / "TRN-12-December-2026.pdf").write_bytes(b"existing")
+    (issue_folder / "TRN-12-December-2026.pdf").write_bytes(_make_valid_pdf_bytes())
     scoped_key = progress_key(url, str(destination), False)
     progress = {
         "completed": [url],
@@ -1036,7 +1039,7 @@ def test_download_worker_downloads_partial_results_and_continues_after_scan_fail
             pass
 
     def fake_fetch_pdf(
-        url, dest_dir, prefix, cookies, flat, download_dir, log_fn, issue_url=None
+        url, dest_dir, prefix, cookies, flat, download_dir, log_fn, issue_url=None, stop_requested=None
     ):
         downloaded.append(url)
         return True, url.rsplit("/", 1)[-1]
@@ -1230,7 +1233,7 @@ def test_download_worker_passes_direct_pdf_url_from_issue_mode(monkeypatch, tmp_
 
     class Driver:
         def get_cookies(self):
-            return [{"name": "auth", "value": "token"}]
+            return [{"name": "auth", "value": "token", "path": "/mrr/", "domain": ".trains.com"}]
 
     class DirectDownloader:
         def __init__(self, download_dir, headless, log_fn, stop_requested=None):
@@ -1253,7 +1256,7 @@ def test_download_worker_passes_direct_pdf_url_from_issue_mode(monkeypatch, tmp_
             pass
 
     def fake_fetch_pdf(
-        url, dest_dir, prefix, cookies, flat, download_dir, log_fn, issue_url=None
+        url, dest_dir, prefix, cookies, flat, download_dir, log_fn, issue_url=None, stop_requested=None
     ):
         captured.update(
             url=url,
@@ -1281,7 +1284,7 @@ def test_download_worker_passes_direct_pdf_url_from_issue_mode(monkeypatch, tmp_
         "url": pdf_url,
         "dest_dir": str(tmp_path / "MRR"),
         "prefix": "MRR",
-        "cookies": {"auth": "token"},
+        "cookies": [{"name": "auth", "value": "token", "path": "/mrr/", "domain": ".trains.com"}],
         "flat": False,
         "issue_url": issue_url,
     }
@@ -1337,7 +1340,7 @@ def test_download_worker_skips_issue_in_legacy_folder_without_progress(
         "load_progress",
         lambda: {"completed": [], "completed_scoped": [], "failed": []},
     )
-    monkeypatch.setattr(trains_app, "save_progress", lambda _progress: None)
+    monkeypatch.setattr(trains_app, "save_progress", lambda _progress, **_kwargs: None)
 
     worker = trains_app.DownloadWorker(
         ["Model Railroader"], str(tmp_path), False, True, None, True,

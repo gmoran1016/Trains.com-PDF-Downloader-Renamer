@@ -1,4 +1,4 @@
-"""Run one isolated organizer request through the packaged Python worker."""
+"""Check completion and cooperative cancellation in the packaged worker."""
 
 from __future__ import annotations
 
@@ -56,6 +56,24 @@ def main() -> int:
             check=False,
         )
 
+        # Queue controls with the start request so even a fast worker sees cancellation.
+        # Use a read-only scan and retain a sentinel to check that the collection survives.
+        sentinel = source / "original.pdf"
+        sentinel.write_bytes(b"unchanged")
+        request["options"].update(mode="scan", destination_dir=str(source))
+        controls = [request, *({"v": 1, "job_id": job_id, "command": action}
+                              for action in ("pause", "cancel"))]
+        cancelled = subprocess.run(
+            [str(worker), "--stdio"],
+            input="".join(json.dumps(row) + "\n" for row in controls),
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+            env=environment, check=True,
+        )
+        endings = [event.payload["outcome"] for line in cancelled.stdout.splitlines()
+                   if (event := decode_event(line)).event == "completed"]
+        if endings != ["cancelled"] or sentinel.read_bytes() != b"unchanged":
+            raise SystemExit(f"Packaged cancellation failed: {endings}")
+
     if result.returncode != 0:
         raise SystemExit(
             f"Packaged worker exited with {result.returncode}.\n"
@@ -73,7 +91,7 @@ def main() -> int:
     completed = [event for event in events if event.event == "completed" and event.job_id == job_id]
     if len(completed) != 1 or completed[0].payload.get("outcome") != "no-results":
         raise SystemExit(f"Packaged worker returned an unexpected terminal result: {completed}")
-    print("Packaged Python worker completed an isolated organize request.")
+    print("Packaged Python worker passed isolated organization and cancellation checks.")
     return 0
 
 

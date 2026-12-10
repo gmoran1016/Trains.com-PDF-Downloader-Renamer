@@ -1,7 +1,10 @@
-import { ArrowDownToLine } from "lucide-react";
+import { useEffect, useState } from "react";
+import { desktopInvoke, errorMessage } from "../desktop";
+import { Coverage, ReportActions, RunDetails, useReport } from "./Reports";
 import { Button, CheckField, PathField, Section } from "./controls";
 import type {
-  JobKind,
+  Options,
+  Start,
   OrganizerSummary,
   Settings,
   Snapshot,
@@ -10,11 +13,15 @@ import type {
 const publications = [
   ["Model Railroader", "MRR", "Monthly"],
   ["Trains Magazine", "TRN", "Monthly"],
-  ["Classic Toy Trains", "CTT", "Monthly"],
+  ["Classic Toy Trains", "CTT", "Varies by year"],
   ["Classic Trains", "CTR", "Quarterly"],
   ["Garden Railways", "GRW", "Seasonal / archived"],
 ];
 export const headings: Record<WorkArea, [string, string]> = {
+  library: [
+    "Magazine library",
+    "Check your archive, inspect individual PDFs and choose gaps to fill. Scanning leaves your files unchanged.",
+  ],
   magazines: [
     "Magazine archive",
     "Download publications into your local collection.",
@@ -29,6 +36,9 @@ export const headings: Record<WorkArea, [string, string]> = {
   ],
 };
 interface Props {
+  options: Options;
+  setOptions: (changes: Partial<Options>) => void;
+  start: Start;
   area: WorkArea;
   settings: Settings;
   state: Snapshot;
@@ -37,6 +47,9 @@ interface Props {
   onError: (message: string) => void;
 }
 export function Workflows({
+  options: o,
+  setOptions,
+  start,
   area,
   settings: s,
   state,
@@ -45,7 +58,8 @@ export function Workflows({
   onError,
 }: Props) {
   const path = (
-    field: "base_dir" | "track_plans_dir" | "org_src" | "org_dst",
+    field:
+      "library_dir" | "base_dir" | "track_plans_dir" | "org_src" | "org_dst",
     label: string,
   ) => (
     <PathField
@@ -76,9 +90,138 @@ export function Workflows({
       onChange={(checked) => void patch({ [key]: checked }).catch(() => {})}
     />
   );
+  const library = area === "library";
+  const folder = library
+    ? s.library_dir
+    : area === "magazines"
+      ? s.base_dir
+      : area === "track-plans"
+        ? s.track_plans_dir
+        : s.org_dst;
+  const [ready, setReady] = useState<{
+    chrome: boolean;
+    writable: boolean;
+  } | null>(null);
+  useEffect(() => {
+    let live = true;
+    setReady(null);
+    if (library || area === "organize") return;
+    const timer = setTimeout(
+      () =>
+        void desktopInvoke<{ chrome: boolean; writable: boolean }>(
+          "readiness",
+          { folder },
+        )
+          .then((v) => {
+            if (live) setReady(v);
+          })
+          .catch(() => {}),
+      350,
+    );
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [folder, library, area]);
+  const latest = state.history?.find(
+    (h) =>
+      (h.kind === area && !h.library) ||
+      ((area === "organize" || library) &&
+        h.kind === "download-missing" &&
+        h.library === library &&
+        h.id === state.organizer_id),
+  );
+  const { report: run, error: runError } = useReport(
+    latest?.kind === "organize" ? null : latest?.id,
+  );
+  const { report: scan, error: scanError } = useReport(
+    library || area === "organize" ? state.organizer_id : null,
+  );
+  const summary =
+    scan?.summary?.refreshed || scan?.summary || state.organizer_summary;
+  const result = run ? (
+    <details
+      className="last-run"
+      key={run.header.id}
+      open={state.history?.[0]?.id === run.header.id}
+    >
+      <summary>
+        Last {run.header.catalog ? "preview" : "run"} · {run.header.outcome} ·{" "}
+        {new Date(run.header.at).toLocaleString()}
+      </summary>
+      <RunDetails report={run} busy={state.busy} />
+    </details>
+  ) : runError ? (
+    <p role="alert">{runError}</p>
+  ) : null;
+  const years = (
+    <div className="year-range">
+      {(["from", "to"] as const).map((k) => (
+        <label key={k}>
+          {k === "from" ? "From year" : "To year"}
+          <input
+            type="number"
+            min={1800}
+            max={2200}
+            placeholder="Any"
+            value={o[k]}
+            disabled={state.busy}
+            onChange={(e) => setOptions({ [k]: e.target.value })}
+          />
+        </label>
+      ))}
+    </div>
+  );
+  const toggle = (
+    k: keyof Pick<Options, "full" | "recent" | "fresh" | "stamp" | "copy">,
+    label: string,
+  ) => (
+    <CheckField
+      label={label}
+      checked={o[k]}
+      disabled={state.busy}
+      onChange={(checked) => setOptions({ [k]: checked })}
+    />
+  );
+  const location = (
+    <div className="report-tools">
+      <Button
+        variant="quiet"
+        disabled={!folder}
+        onClick={() =>
+          void desktopInvoke("open_local", { path: folder }).catch((e) =>
+            onError(errorMessage(e)),
+          )
+        }
+      >
+        Open folder
+      </Button>
+      {ready && folder && !library && (
+        <span className="field-note">
+          {ready.writable
+            ? "Destination writable"
+            : "Check destination permissions"}
+        </span>
+      )}
+      {ready && (area === "magazines" || area === "track-plans") && (
+        <span className="field-note">
+          {ready.chrome
+            ? "Chrome detected"
+            : "Chrome not found in standard locations"}{" "}
+          ·{" "}
+          {state.verified
+            ? "Session verified"
+            : state.cookie_file_exists
+              ? "Session saved"
+              : "Sign in through Settings or visible Chrome"}
+        </span>
+      )}
+    </div>
+  );
   if (area === "magazines")
     return (
       <>
+        {result}
         <Section
           title="Publications"
           actions={
@@ -134,15 +277,28 @@ export function Workflows({
         </Section>
         <Section title="Destination">
           {path("base_dir", "Magazine save folder")}
+          {location}
           <p className="field-note">
             Existing PDFs are checked before downloads resume.
           </p>
         </Section>
         <Section title="Download options">
+          {years}
+          {toggle("recent", "Latest 12 dated issues per publication")}
+          {toggle("fresh", "Only newly discovered issues")}
+          <p className="field-note">
+            Leave years blank for all dates. Preview the list to choose
+            individual issues. The three-page limit also applies to real
+            downloads.
+          </p>
           <div className="options-grid">
             {check("newest_first", "Newest issues first")}
             {check("include_specials", "Include special issues")}
-            {check("test_mode", "Test mode (first 3 archive pages)")}
+            {check("test_mode", "First 3 archive pages")}
+            <p className="field-note">
+              This limits discovery per publication. Download still saves real
+              PDFs.
+            </p>
             {check("headless", "Keep magazine browser hidden")}
           </div>
         </Section>
@@ -151,8 +307,11 @@ export function Workflows({
   if (area === "track-plans")
     return (
       <>
+        {result}
         <Section title="Destination">
           {path("track_plans_dir", "Track-plan save folder")}
+          {location}
+          {toggle("full", "Recheck all plan pages")}
           <p className="field-note">
             Original filenames are kept. Plans already in this folder are
             skipped.
@@ -167,12 +326,90 @@ export function Workflows({
         </Section>
       </>
     );
+  const sameScope = library
+    ? s.library_dir === state.settings.library_dir
+    : s.org_src === state.settings.org_src &&
+      s.org_dst === state.settings.org_dst &&
+      s.org_prefix === state.settings.org_prefix;
+  const findings =
+    summary && sameScope ? (
+      <div className="findings" key={state.organizer_id || "scan"}>
+        <OrganizerResults
+          summary={summary}
+          verified={["success", "no-results"].includes(state.organizer_outcome)}
+        />
+        {state.organizer_id && (
+          <ReportActions id={state.organizer_id} folder={summary.dest_dir} />
+        )}
+        {summary.mode === "preview" && scan && (
+          <p
+            className={
+              o.copy !== !!scan.options.preview_copy ||
+              o.stamp !== !!scan.options.stamp_metadata
+                ? "inline-warning"
+                : "field-note"
+            }
+          >
+            Preview settings · {scan.options.preview_copy ? "Copy" : "Move"} ·{" "}
+            {scan.options.stamp_metadata ? "Update metadata" : "Keep metadata"}.{" "}
+            {o.copy !== !!scan.options.preview_copy ||
+            o.stamp !== !!scan.options.stamp_metadata
+              ? "Settings have changed. Preview again to review the new actions."
+              : "Organize checks files again and uses the current settings."}
+          </p>
+        )}
+        <Coverage
+          summary={summary}
+          id={state.organizer_id || undefined}
+          canRepair={state.can_download_missing}
+          busy={state.busy}
+          start={start}
+        />
+      </div>
+    ) : null;
+  const scanOptions = (
+    <>
+      {years}
+      {toggle("full", "Recheck every PDF and rebuild cached verification")}
+      {check("org_headless", "Hide browser for missing-issue downloads")}
+    </>
+  );
+  if (library)
+    return (
+      <>
+        {result}
+        <Section title="Collection folder">
+          {path("library_dir", "Library folder")}
+          {location}
+          <details className="report-details">
+            <summary>Coverage range and verification</summary>
+            {scanOptions}
+          </details>
+        </Section>
+        {scanError && <p role="alert">{scanError}</p>}
+        {findings || (
+          <p className="empty-summary">
+            Scan a folder to see coverage by publication and year. The latest
+            matching report will appear here when you return.
+          </p>
+        )}
+      </>
+    );
   return (
     <>
+      {result}
+      {scanError && <p role="alert">{scanError}</p>}
+      {findings && (
+        <details open className="last-run" key={state.organizer_id}>
+          <summary>Latest organizer findings</summary>
+          {findings}
+        </details>
+      )}
       <Section title="Folders">
         <div className="folder-fields">
           {path("org_src", "Source folder")}
           {path("org_dst", "Archive destination")}
+          {location}
         </div>
         <div className="field prefix-field">
           <label htmlFor="org_prefix">Magazine prefix</label>
@@ -194,25 +431,28 @@ export function Workflows({
             Use Auto-detect unless filenames need a hint.
           </p>
         </div>
-        {check("org_headless", "Hide browser for missing-issue downloads")}
       </Section>
-      {state.organizer_summary ? (
-        <OrganizerResults
-          summary={state.organizer_summary}
-          verified={
-            state.organizer_outcome === "success" ||
-            state.organizer_outcome === "no-results"
-          }
-        />
-      ) : (
-        <div className="empty-summary">
-          <h2>Coverage report</h2>
-          <p className="muted">
-            After a scan, review organized files, conflicts, and missing issues
-            here.
+      <Section title="File changes">
+        {toggle("copy", "Copy files and keep originals")}
+        {toggle("stamp", "Update PDF metadata")}
+        <p className="field-note">
+          Organize PDFs{" "}
+          {o.copy
+            ? "copies files to the archive"
+            : "moves files into year folders"}
+          {o.stamp ? " and updates metadata" : ""}. Preview changes first to
+          inspect paths and conflicts. A move journal records file locations.
+          Keep backups of original metadata.
+        </p>
+        <details className="report-details">
+          <summary>Coverage range and verification</summary>
+          {scanOptions}
+          <p className="field-note">
+            The year range limits coverage reporting. Organization processes the
+            entire source folder.
           </p>
-        </div>
-      )}
+        </details>
+      </Section>
     </>
   );
 }
@@ -225,6 +465,10 @@ function OrganizerResults({
 }) {
   const complete = s.scan_complete && verified;
   const metrics: [keyof OrganizerSummary, string][] = [
+    ["scanned", "Scanned"],
+    ["copied", "Copied"],
+    ["duplicates", "Identical copies"],
+    ["ambiguous", "Ambiguous"],
     ["moved", "Moved"],
     ["already_correct", "Already correct"],
     ["unrecognized", "Unrecognized"],
@@ -252,6 +496,16 @@ function OrganizerResults({
         </span>
       }
     >
+      <p>
+        {s.mode === "preview"
+          ? "Preview only. No collection files changed."
+          : s.mode === "scan"
+            ? "Read-only inventory."
+            : ""}
+      </p>
+      <p className="field-note">
+        {s.dest_dir} {s.scanned_at && new Date(s.scanned_at).toLocaleString()}
+      </p>
       {!complete && (
         <p className="inline-warning">
           These are partial findings. Run a complete scan before downloading
@@ -259,14 +513,20 @@ function OrganizerResults({
         </p>
       )}
       <dl className="summary-counts">
-        {metrics.map(([key, label]) => (
-          <div key={key}>
-            <dt>{label}</dt>
-            <dd>{typeof s[key] === "number" ? String(s[key]) : "0"}</dd>
-          </div>
-        ))}
+        {metrics
+          .filter(
+            ([key]) =>
+              s.mode !== "scan" ||
+              ["scanned", "duplicates", "ambiguous", "corrupt"].includes(key),
+          )
+          .map(([key, label]) => (
+            <div key={key}>
+              <dt>{label}</dt>
+              <dd>{typeof s[key] === "number" ? String(s[key]) : "0"}</dd>
+            </div>
+          ))}
       </dl>
-      {gaps.length > 0 && (
+      {!s.coverage && gaps.length > 0 && (
         <div className="coverage-index">
           <h3>Missing issues</h3>
           {gaps.map(({ prefix, year, months }) => (
@@ -299,59 +559,104 @@ export function WorkflowAction({
   settings: s,
   state,
   start,
-  onClearCache,
-}: {
-  area: WorkArea;
-  settings: Settings;
-  state: Snapshot;
-  start: (kind: JobKind) => void;
-  onClearCache: () => void;
-}) {
-  const labels: Record<WorkArea, string> = {
-    magazines: "Download selected magazines",
-    "track-plans": "Download all track plans",
-    organize: "Organize PDFs",
+  options: o,
+}: Pick<Props, "area" | "settings" | "state" | "start" | "options">) {
+  const magazine = area === "magazines",
+    track = area === "track-plans",
+    library = area === "library";
+  const years = {
+    start_year: o.from ? Number(o.from) : null,
+    end_year: o.to ? Number(o.to) : null,
   };
-  const ready =
-    area === "magazines"
-      ? s.selected_magazines.length > 0 && !!s.base_dir.trim()
-      : area === "track-plans"
-        ? !!s.track_plans_dir.trim()
-        : !!s.org_src.trim() && !!s.org_dst.trim();
-  const hint = !ready
-    ? area === "organize"
-      ? "Choose source and destination folders."
-      : area === "magazines"
+  const invalid =
+    !track &&
+    ([o.from, o.to].some(
+      (v) => v !== "" && (!Number.isInteger(+v) || +v < 1800 || +v > 2200),
+    ) ||
+      !!(o.from && o.to && +o.from > +o.to));
+  const ready = magazine
+    ? s.selected_magazines.length && s.base_dir.trim()
+    : track
+      ? s.track_plans_dir.trim()
+      : library
+        ? s.library_dir.trim()
+        : s.org_src.trim() && s.org_dst.trim();
+  const disabled = state.busy || !ready || invalid;
+  const run = (preview: boolean) => {
+    if (magazine)
+      start("magazines", {
+        ...years,
+        recent_only: o.recent,
+        new_only: o.fresh,
+        catalog_only: preview,
+      });
+    else if (track)
+      start("track-plans", { full_scan: o.full, catalog_only: preview });
+    else
+      start("organize", {
+        ...years,
+        library,
+        mode: library ? "scan" : preview ? "preview" : o.copy ? "copy" : "move",
+        preview_copy: o.copy,
+        stamp_metadata: o.stamp && !library,
+        force_recheck: o.full,
+      });
+  };
+  const hint = invalid
+    ? "Use years from 1800 to 2200 in order."
+    : !ready
+      ? magazine
         ? "Select publications and a destination."
-        : "Choose a destination folder."
-    : "";
+        : "Choose the required folders."
+      : magazine
+        ? [
+            s.selected_magazines.length + " selected",
+            s.include_specials ? "with specials" : "regular only",
+            o.from || o.to
+              ? (o.from || "earliest") + "–" + (o.to || "latest")
+              : "",
+            o.recent ? "latest 12" : "",
+            o.fresh ? "new only" : "",
+            s.test_mode ? "first 3 pages" : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : track
+          ? o.full
+            ? "Full recheck"
+            : "Reuse verified plans"
+          : library
+            ? "Read-only"
+            : (o.copy ? "Copy" : "Move") +
+              (o.stamp ? " and update metadata" : " without metadata changes");
   return (
     <footer className="workflow-actions">
       <div className="primary-actions">
         <Button
           data-layout-critical
           variant="primary"
-          disabled={!ready || state.busy}
-          onClick={() => start(area)}
+          disabled={!!disabled}
+          onClick={() => run(false)}
         >
-          <ArrowDownToLine size={17} />
-          {labels[area]}
+          {magazine
+            ? "Download selected magazines"
+            : track
+              ? "Download all track plans"
+              : library
+                ? "Scan library"
+                : "Organize PDFs"}
         </Button>
-        {area === "organize" && state.can_download_missing && (
-          <Button
-            data-layout-critical
-            onClick={() => start("download-missing")}
-          >
-            Download Missing
+        {!library && (
+          <Button disabled={!!disabled} onClick={() => run(true)}>
+            {magazine
+              ? "Preview issues"
+              : track
+                ? "Choose plans"
+                : "Preview changes"}
           </Button>
         )}
-        {hint && <span className="action-hint">{hint}</span>}
       </div>
-      {area === "magazines" && (
-        <Button variant="quiet" disabled={state.busy} onClick={onClearCache}>
-          Clear cache
-        </Button>
-      )}
+      <span className="action-hint">{hint}</span>
     </footer>
   );
 }

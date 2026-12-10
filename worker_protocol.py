@@ -9,9 +9,9 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 JOB_KINDS = frozenset(
-    {"magazines", "track-plans", "organize", "download-missing"}
+    {"magazines", "track-plans", "organize", "download-missing", "account"}
 )
-EVENT_NAMES = frozenset({"started", "log", "progress", "error", "completed"})
+EVENT_NAMES = frozenset({"started", "log", "progress", "error", "completed", "summary-part"})
 TERMINAL_OUTCOMES = frozenset({"success", "no-results", "failed", "cancelled"})
 LOG_LEVELS = frozenset({"debug", "info", "warning", "error"})
 
@@ -30,6 +30,12 @@ class StartCommand:
 @dataclass(frozen=True)
 class CancelCommand:
     job_id: str
+
+
+@dataclass(frozen=True)
+class PauseCommand:
+    job_id: str
+    paused: bool
 
 
 @dataclass(frozen=True)
@@ -93,8 +99,8 @@ def _require_fields(
         raise ProtocolError("protocol record contains unsupported fields")
 
 
-def decode_command(line: str) -> StartCommand | CancelCommand:
-    """Decode one v1 start or cancel command."""
+def decode_command(line: str) -> StartCommand | CancelCommand | PauseCommand:
+    """Decode one v1 job or control command."""
 
     record = _parse_record(line)
     job_id = _check_envelope(record)
@@ -112,6 +118,10 @@ def decode_command(line: str) -> StartCommand | CancelCommand:
         if not isinstance(options, dict):
             raise ProtocolError("start options must be a JSON object")
         return StartCommand(job_id=job_id, job_kind=job_kind, options=options)
+
+    if command in ("pause", "resume"):
+        _require_fields(record, required={"v", "job_id", "command"})
+        return PauseCommand(job_id, command == "pause")
 
     if command == "cancel":
         _require_fields(record, required={"v", "job_id", "command"})
@@ -176,6 +186,12 @@ def _validate_event_payload(event: str, payload: dict[str, Any]) -> None:
             raise ProtocolError("error message must be text")
         return
 
+    if event == "summary-part":
+        _require_fields(payload, required={"data"})
+        if not isinstance(payload["data"], str):
+            raise ProtocolError("summary part must contain text")
+        return
+
     if event == "completed":
         _require_fields(payload, required={"outcome"}, optional={"summary"})
         if (
@@ -201,7 +217,7 @@ def decode_event(line: str) -> WorkerEvent:
     _require_fields(
         record,
         required={"v", "job_id", "event"},
-        optional={"level", "message", "done", "total", "per_magazine", "outcome", "summary"},
+        optional={"level", "message", "done", "total", "per_magazine", "outcome", "summary", "data"},
     )
     payload = {key: value for key, value in record.items() if key not in {"v", "job_id", "event"}}
     _validate_event_payload(event, payload)

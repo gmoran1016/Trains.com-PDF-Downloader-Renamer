@@ -13,6 +13,7 @@ use tauri::{
     tray::TrayIconBuilder,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_opener::OpenerExt;
 use trains_com_downloader::{
     app::{ActivityPage, Snapshot, TrainsApp},
     worker::{EmbeddedWorkerLauncher, JobKind, WorkerLauncher},
@@ -43,8 +44,20 @@ fn publish(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-async fn get_snapshot(state: State<'_, DesktopState>) -> CommandResult<DesktopSnapshot> {
-    Ok(snapshot(&state))
+async fn get_snapshot(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> CommandResult<DesktopSnapshot> {
+    let result = snapshot(&state);
+    // A request from the packaged frontend proves the webview reached the native bridge.
+    if std::env::args().any(|a| a == "--smoke-startup")
+        && std::env::args().any(|a| a == "--data-dir")
+    {
+        std::fs::File::create_new(data_directory().join("frontend-ready"))
+            .map_err(|e| e.to_string())?;
+        app.exit(0);
+    }
+    Ok(result)
 }
 #[tauri::command]
 async fn is_portable() -> bool {
@@ -69,15 +82,198 @@ async fn start_job(
     app: tauri::AppHandle,
     state: State<'_, DesktopState>,
     kind: JobKind,
+    options: Option<Value>,
 ) -> CommandResult<DesktopSnapshot> {
     state
         .core
         .lock()
         .map_err(|_| "The job could not be started.")?
-        .start_job(kind)?;
+        .start_with_options(kind, options.unwrap_or_else(|| json!({})))?;
     publish(&app);
     Ok(snapshot(&state))
 }
+#[tauri::command]
+async fn pause_job(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    paused: bool,
+) -> CommandResult<()> {
+    state
+        .core
+        .lock()
+        .map_err(|_| "Worker unavailable.")?
+        .set_paused(paused)?;
+    publish(&app);
+    Ok(())
+}
+#[tauri::command]
+async fn forget_session(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> CommandResult<()> {
+    state
+        .core
+        .lock()
+        .map_err(|_| "Settings unavailable.")?
+        .forget_session()?;
+    publish(&app);
+    Ok(())
+}
+#[tauri::command]
+async fn get_report(state: State<'_, DesktopState>, id: String) -> CommandResult<Value> {
+    state
+        .core
+        .lock()
+        .map_err(|_| "History unavailable.")?
+        .report(&id)
+}
+#[tauri::command]
+async fn repeat_job(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    id: String,
+    urls: Vec<String>,
+    failed_only: bool,
+    extend: bool,
+) -> CommandResult<()> {
+    state
+        .core
+        .lock()
+        .map_err(|_| "History unavailable.")?
+        .repeat(&id, urls, failed_only, extend)?;
+    publish(&app);
+    Ok(())
+}
+#[tauri::command]
+async fn export_report(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> CommandResult<Option<String>> {
+    let report = state
+        .core
+        .lock()
+        .map_err(|_| "History unavailable.")?
+        .report(&id)?;
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_file_name(format!("trains-{id}.json"))
+        .add_filter("JSON report", &["json"])
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    if !file
+        .path()
+        .extension()
+        .is_some_and(|v| v.eq_ignore_ascii_case("json"))
+    {
+        return Err("Choose a JSON filename.".into());
+    }
+    let bytes = serde_json::to_vec_pretty(&report).map_err(|_| "Could not format report.")?;
+    use std::io::Write;
+    let parent = file.path().parent().ok_or("Choose a destination folder.")?;
+    let mut output =
+        tempfile::NamedTempFile::new_in(parent).map_err(|_| "Cannot create the report.")?;
+    output
+        .write_all(&bytes)
+        .and_then(|_| output.as_file().sync_all())
+        .map_err(|_| "Cannot write the report.")?;
+    output
+        .persist_noclobber(file.path())
+        .map_err(|_| "Choose a new writable filename. Existing files are preserved.")?;
+    Ok(Some(file.path().to_string_lossy().into_owned()))
+}
+#[tauri::command]
+async fn open_local(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    path: String,
+    id: Option<String>,
+) -> CommandResult<()> {
+    let target = Path::new(&path)
+        .canonicalize()
+        .map_err(|_| "This file or folder is no longer available.")?;
+    let allowed = {
+        let core = state.core.lock().map_err(|_| "Settings unavailable.")?;
+        let s = core.settings();
+        let same =
+            |p: &str| !p.is_empty() && Path::new(p).canonicalize().is_ok_and(|v| v == target);
+        if target.is_dir() {
+            [
+                &s.base_dir,
+                &s.track_plans_dir,
+                &s.org_src,
+                &s.org_dst,
+                &s.library_dir,
+            ]
+            .iter()
+            .any(|p| same(p))
+                || same(&core.snapshot().data_dir)
+                || core.snapshot().history.iter().any(|h| same(&h.folder))
+        } else if target.is_file()
+            && target
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            let report = core.report(&id.ok_or("Choose a PDF from a report.")?)?;
+            let summary = &report["summary"];
+            [summary, &summary["refreshed"]].iter().any(|s| {
+                ["inventory", "items"].iter().any(|key| {
+                    s[*key].as_array().is_some_and(|items| {
+                        items.iter().any(|item| {
+                            ["source", "destination", "path"]
+                                .iter()
+                                .any(|k| item[*k].as_str().is_some_and(same))
+                        })
+                    })
+                })
+            })
+        } else {
+            false
+        }
+    };
+    if !allowed {
+        return Err("Choose a configured folder or a PDF from this report.".into());
+    }
+    app.opener()
+        .open_path(target.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|_| "Could not open this location.".into())
+}
+
+#[tauri::command]
+async fn readiness(folder: String) -> Value {
+    let mut candidates = vec![PathBuf::from(
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    )];
+    for key in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        if let Some(root) = std::env::var_os(key) {
+            candidates.push(PathBuf::from(root).join("Google/Chrome/Application/chrome.exe"));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for exe in [
+                "chrome.exe",
+                "google-chrome",
+                "google-chrome-stable",
+                "chromium",
+            ] {
+                candidates.push(dir.join(exe));
+            }
+        }
+    }
+    let chrome = candidates.iter().any(|p| p.is_file());
+    let mut directory = Path::new(&folder);
+    while !directory.exists() {
+        let Some(parent) = directory.parent() else {
+            break;
+        };
+        directory = parent;
+    }
+    let writable = directory.is_dir() && tempfile::NamedTempFile::new_in(directory).is_ok();
+    json!({"chrome":chrome,"writable":writable})
+}
+
 #[tauri::command]
 async fn stop_job(
     app: tauri::AppHandle,
@@ -162,6 +358,7 @@ async fn clear_cache(
 async fn choose_path(field: String, initial: String) -> CommandResult<Option<String>> {
     if ![
         "base_dir",
+        "library_dir",
         "track_plans_dir",
         "org_src",
         "org_dst",
@@ -333,6 +530,13 @@ fn main() {
             update_settings,
             start_job,
             stop_job,
+            pause_job,
+            forget_session,
+            get_report,
+            repeat_job,
+            export_report,
+            open_local,
+            readiness,
             get_activity,
             clear_activity,
             copy_errors,

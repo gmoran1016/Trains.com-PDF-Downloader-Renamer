@@ -47,9 +47,10 @@ try {
         Run-Step $cargo @('clippy','--manifest-path','desktop-ui/src-tauri/Cargo.toml','--all-targets','--features','ui-qa','--','-D','warnings')
     }
     Write-Host 'Building the bundled Python worker...'
-    Run-Step $PythonPath @('-m','PyInstaller','--noconfirm','--onefile','--console','--name','TrainsDownloaderWorker','--distpath',(Join-Path $buildRoot 'worker-dist'),'--workpath',(Join-Path $buildRoot 'worker-work'),'--specpath',(Join-Path $buildRoot 'worker-spec'),'--collect-all','PyQt5','--collect-all','selenium','--collect-all','pypdf','--hidden-import','requests','--hidden-import','trains_app','worker_main.py')
+    Run-Step $PythonPath @('-m','PyInstaller','--noconfirm','--onefile','--console','--name','TrainsDownloaderWorker','--distpath',(Join-Path $buildRoot 'worker-dist'),'--workpath',(Join-Path $buildRoot 'worker-work'),'--specpath',(Join-Path $buildRoot 'worker-spec'),'--hidden-import','PyQt5.QtCore','--collect-all','selenium','--collect-all','pypdf','--hidden-import','requests','--hidden-import','trains_app','worker_main.py')
     $env:TRAINSDOWNLOADER_WORKER = Join-Path $buildRoot 'worker-dist/TrainsDownloaderWorker.exe'
     Run-Step $PythonPath @('scripts/smoke_test_worker.py')
+    Run-Step $cargo @('test','--locked','--manifest-path','rust-ui/Cargo.toml','--test','library_tests','--','--ignored')
     $tauriConfigArgs = @()
     if (-not $env:TAURI_SIGNING_PRIVATE_KEY -or -not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
         $localTauriConfig = Join-Path $buildRoot 'tauri-local-build.json'

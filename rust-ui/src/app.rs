@@ -2,12 +2,13 @@
 pub use crate::worker::{UnavailableWorker, WorkerLauncher};
 use crate::{
     model::{AppPage, JobOutcome, JobState, LogEntry, LogLevel},
+    reports::{self, Header},
     requests,
     settings::Settings,
-    worker::{JobKind, WorkerEvent, WorkerHandle, WorkerNotifier},
+    worker::{JobKind, WorkerEvent, WorkerHandle, WorkerNotifier, WorkerRequest},
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
@@ -21,6 +22,12 @@ use std::{
 
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
+    pub data_dir: String,
+    pub history: Vec<Header>,
+    pub organizer_id: Option<String>,
+    pub paused: bool,
+    pub verified: Option<bool>,
+    pub job_kind: Option<JobKind>,
     pub settings: Settings,
     pub settings_error: Option<String>,
     pub job: JobState,
@@ -54,7 +61,14 @@ pub struct TrainsApp {
     sequence: u64,
     organizer_summary: Option<Value>,
     organizer_outcome: JobOutcome,
-    organizer_destination: String,
+    history: Vec<Header>,
+    active_request: Option<WorkerRequest>,
+    active_scope: Value,
+    active_library: bool,
+    first_log: usize,
+    organizer_id: Option<String>,
+    paused: bool,
+    verified: Option<bool>,
     notice: Option<String>,
     current_error: Option<String>,
     log_sequence: u64,
@@ -64,7 +78,8 @@ pub struct TrainsApp {
 impl TrainsApp {
     pub fn new(data_dir: PathBuf, launcher: Box<dyn WorkerLauncher>) -> Self {
         let loaded = Settings::load(&data_dir);
-        Self {
+        let mut app = Self {
+            history: reports::list(&data_dir),
             data_dir,
             launcher: Arc::from(launcher),
             notifier: WorkerNotifier::new(|| {}),
@@ -77,12 +92,20 @@ impl TrainsApp {
             sequence: 0,
             organizer_summary: None,
             organizer_outcome: JobOutcome::Idle,
-            organizer_destination: String::new(),
+            active_request: None,
+            active_scope: Value::Null,
+            active_library: false,
+            first_log: 0,
+            organizer_id: None,
+            paused: false,
+            verified: None,
             notice: None,
             current_error: None,
             log_sequence: 0,
             warning_count: 0,
-        }
+        };
+        app.restore_scan();
+        app
     }
     pub fn set_notifier(&mut self, notifier: WorkerNotifier) {
         self.notifier = notifier;
@@ -108,12 +131,18 @@ impl TrainsApp {
             done: self.job.done,
             total: self.job.total,
             per_magazine: self.job.per_magazine.clone(),
-            summary: self.job.summary.clone(),
+            summary: self.job.summary.as_ref().map(reports::compact),
             stop_requested: self.job.stop_requested,
             logs: Vec::new(),
             errors: Vec::new(),
         };
         Snapshot {
+            data_dir: self.data_dir.to_string_lossy().into_owned(),
+            history: self.history.clone(),
+            organizer_id: self.organizer_id.clone(),
+            paused: self.paused,
+            verified: self.verified,
+            job_kind: self.job_kind,
             settings,
             settings_error: self.settings_error.clone(),
             job,
@@ -122,14 +151,13 @@ impl TrainsApp {
             error_count: self.job.errors.len(),
             warning_count: self.warning_count,
             cookie_file_exists: std::path::Path::new(&self.settings.cookies_path).is_file(),
-            organizer_summary: self.organizer_summary.clone(),
+            organizer_summary: self.organizer_summary.as_ref().map(reports::compact),
             organizer_outcome: self.organizer_outcome,
             can_download_missing: self.can_start_job()
-                && self.organizer_destination == self.settings.org_dst
                 && self
                     .organizer_summary
                     .as_ref()
-                    .is_some_and(|s| requests::can_download_missing(s, self.organizer_outcome)),
+                    .is_some_and(|s| requests::has_gaps(s, self.organizer_outcome)),
             notice: self.notice.clone(),
         }
     }
@@ -139,6 +167,7 @@ impl TrainsApp {
             .ok_or("Settings changes must be an object.")?;
         let allowed = [
             "base_dir",
+            "library_dir",
             "track_plans_dir",
             "cookies_path",
             "headless",
@@ -180,30 +209,292 @@ impl TrainsApp {
             self.settings_error = Some(error.clone());
             error
         })?;
+        let old_library = self.settings.selected_page == AppPage::Library;
+        let new_library = updated.selected_page == AppPage::Library;
+        let changed = old_library != new_library
+            || reports::scope(&self.settings, old_library) != reports::scope(&updated, new_library);
+        if self.settings.cookies_path != updated.cookies_path {
+            self.verified = None;
+        }
         self.settings = updated;
+        if changed {
+            self.restore_scan();
+        }
         self.settings_error = None;
         self.notice = None;
         Ok(())
     }
+    pub fn report(&self, id: &str) -> Result<Value, String> {
+        if !self.history.iter().any(|h| h.id == id) {
+            return Err("Unknown report.".into());
+        }
+        reports::read(&self.data_dir, id)
+    }
+    fn restore_scan(&mut self) {
+        self.organizer_id = None;
+        self.organizer_summary = None;
+        self.organizer_outcome = JobOutcome::Idle;
+        let library = self.settings.selected_page == AppPage::Library;
+        let scope = reports::scope(&self.settings, library);
+        let matches_scope = |h: &Header| {
+            matches!(h.kind, JobKind::Organize | JobKind::DownloadMissing)
+                && h.library == library
+                && h.scope == scope
+        };
+        let Some(header) = self.history.iter().find(|h| {
+            matches_scope(h)
+                || h.changed_roots.iter().any(|path| {
+                    if library {
+                        reports::overlaps(path, &self.settings.library_dir)
+                    } else {
+                        reports::overlaps(path, &self.settings.org_src)
+                            || reports::overlaps(path, &self.settings.org_dst)
+                    }
+                })
+        }) else {
+            return;
+        };
+        if !matches_scope(header) {
+            return;
+        }
+        let Ok(mut record) = self.report(&header.id) else {
+            return;
+        };
+        let (summary, outcome) = if header.kind == JobKind::DownloadMissing {
+            let refreshed = record["summary"]["refreshed"].take();
+            let outcome = if refreshed["scan_complete"] == true {
+                JobOutcome::Success
+            } else {
+                JobOutcome::Failed
+            };
+            (refreshed, outcome)
+        } else {
+            (record["summary"].take(), header.outcome)
+        };
+        if summary.is_object() {
+            self.organizer_id = Some(header.id.clone());
+            self.organizer_summary = Some(summary);
+            self.organizer_outcome = outcome;
+        }
+    }
+    fn lock_data(&self) -> Result<fs::File, String> {
+        fs::create_dir_all(&self.data_dir).map_err(|_| "Cannot access the data folder.")?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.data_dir.join(".state.lock"))
+            .map_err(|_| "Cannot access the data lock.")?;
+        file.try_lock()
+            .map_err(|_| "Another job is using this data folder. Wait for it to finish.")?;
+        Ok(file)
+    }
+    pub fn forget_session(&mut self) -> Result<(), String> {
+        if !self.can_start_job() {
+            return Err("Wait for the current job to finish.".into());
+        }
+        let _guard = self.lock_data()?;
+        let path = std::path::Path::new(&self.settings.cookies_path);
+        let value: Value = fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or("Cannot read the saved session.")?;
+        if path.is_symlink()
+            || !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+            || !value.as_array().is_some_and(|v| {
+                !v.is_empty()
+                    && v.iter()
+                        .all(|c| c["name"].is_string() && c["value"].is_string())
+            })
+        {
+            return Err("This file does not look like a saved session. It was kept.".into());
+        }
+        fs::remove_file(path).map_err(|_| "Could not remove the saved session.")?;
+        self.verified = None;
+        self.notice = Some("Local session forgotten. Other browser sessions are unchanged.".into());
+        Ok(())
+    }
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        if self.job.stop_requested || self.job.outcome != JobOutcome::Running {
+            return Err("No running job to pause.".into());
+        }
+        self.worker
+            .as_ref()
+            .ok_or("The worker is still starting.")?
+            .set_paused(paused)
+            .map_err(|_| "Could not change the job state.")?;
+        self.paused = paused;
+        self.job.message = if paused {
+            "Pausing at the next safe point…"
+        } else {
+            "Resuming…"
+        }
+        .into();
+        Ok(())
+    }
     pub fn start_job(&mut self, kind: JobKind) -> Result<(), String> {
+        self.start_with_options(kind, json!({}))
+    }
+    pub fn start_with_options(&mut self, kind: JobKind, mut options: Value) -> Result<(), String> {
         if !self.can_start_job() {
             return Err("A job is already running. Stop it or wait for it to finish.".into());
         }
-        if kind == JobKind::DownloadMissing && self.organizer_destination != self.settings.org_dst {
-            return Err(
-                "The archive destination changed. Scan it again before downloading missing issues."
-                    .into(),
-            );
+        self.sequence += 1;
+        let id = format!(
+            "job-{}-{}-{}",
+            reports::now(),
+            std::process::id(),
+            self.sequence
+        );
+        let library = self.settings.selected_page == AppPage::Library;
+        let explicit_library = options.as_object_mut().and_then(|o| o.remove("library"));
+        if explicit_library.is_some_and(|v| v != library) {
+            return Err("Reopen the intended work area.".into());
+        }
+        let organizer = self
+            .organizer_summary
+            .as_ref()
+            .map(|s| (s, self.organizer_outcome));
+        let request =
+            requests::configured_request(kind, &self.settings, organizer, id, options, library)?;
+        self.launch(request, library)
+    }
+    pub fn repeat(
+        &mut self,
+        id: &str,
+        mut urls: Vec<String>,
+        failed_only: bool,
+        extend: bool,
+    ) -> Result<(), String> {
+        if !self.can_start_job() {
+            return Err("Wait for the current job to finish.".into());
+        }
+        let report = self.report(id)?;
+        let kind: JobKind =
+            serde_json::from_value(report["header"]["kind"].clone()).map_err(|_| "Invalid run.")?;
+        if !matches!(
+            kind,
+            JobKind::Magazines | JobKind::TrackPlans | JobKind::DownloadMissing
+        ) {
+            return Err("Select a download run.".into());
+        }
+        let items = report["summary"]["items"]
+            .as_array()
+            .ok_or("This run has no saved items.")?;
+        if failed_only {
+            urls = items
+                .iter()
+                .filter(|i| i["status"] == "failed")
+                .filter_map(|i| {
+                    i["url"]
+                        .as_str()
+                        .filter(|u| !u.is_empty())
+                        .map(String::from)
+                })
+                .collect();
+        }
+        if !extend
+            && (urls.is_empty()
+                || urls
+                    .iter()
+                    .any(|url| !items.iter().any(|i| i["url"] == *url)))
+        {
+            return Err("Select items from this report.".into());
+        }
+        let mut options = report["options"].clone();
+        options["cookies_path"] = json!(self.settings.cookies_path);
+        if kind == JobKind::Magazines {
+            options["headless"] = json!(self.settings.headless);
+        }
+        if kind != JobKind::DownloadMissing {
+            options["catalog_only"] = json!(false);
+        }
+        if extend {
+            if kind == JobKind::TrackPlans {
+                return Err("Track plans do not use the magazine page limit.".into());
+            }
+            let previous = options["max_pages"].as_u64().unwrap_or(110);
+            options["max_pages"] = json!((previous + 110).min(5000));
+            if kind == JobKind::Magazines {
+                options["test_mode"] = json!(false);
+                options["catalog_only"] = report["header"]["catalog"].clone();
+            }
+        } else {
+            options["selected_urls"] = json!(urls);
+        }
+        if kind == JobKind::DownloadMissing {
+            let mut choices = json!({});
+            for key in [
+                "prefix",
+                "missing_by_year",
+                "include_specials",
+                "selected_urls",
+                "max_pages",
+            ] {
+                if let Some(v) = options.get(key) {
+                    choices[key] = v.clone();
+                }
+            }
+            let library = self.settings.selected_page == AppPage::Library;
+            if report["header"]["library"] != library
+                || report["header"]["scope"] != reports::scope(&self.settings, library)
+            {
+                return Err("Return to the original Library or Organize folder and scan it before retrying.".into());
+            }
+            // A successful subset may already have filled some of the original gaps.
+            let current = self
+                .organizer_summary
+                .as_ref()
+                .ok_or("Scan this collection again before retrying.")?;
+            let prefix = choices["prefix"].as_str().ok_or("Missing publication.")?;
+            let gaps = &current["missing_by_prefix_year"][prefix];
+            if let Some(years) = choices["missing_by_year"].as_object_mut() {
+                years.retain(|year, months| {
+                    let Some(values) = months.as_array_mut() else {
+                        return false;
+                    };
+                    values.retain(|m| {
+                        gaps[year]
+                            .as_array()
+                            .is_some_and(|available| available.contains(m))
+                    });
+                    !values.is_empty()
+                });
+            }
+            return self.start_with_options(kind, choices);
         }
         self.sequence += 1;
-        let request = requests::build_request(
-            kind,
-            &self.settings,
-            self.organizer_summary
-                .as_ref()
-                .map(|s| (s, self.organizer_outcome)),
-            format!("job-{}-{}", std::process::id(), self.sequence),
-        )?;
+        self.launch(
+            WorkerRequest {
+                job_id: format!(
+                    "job-{}-{}-{}",
+                    reports::now(),
+                    std::process::id(),
+                    self.sequence
+                ),
+                job_kind: kind,
+                options,
+            },
+            false,
+        )
+    }
+    fn launch(&mut self, request: WorkerRequest, library: bool) -> Result<(), String> {
+        let kind = request.job_kind;
+        self.active_scope = reports::scope(&self.settings, library);
+        self.active_library = library;
+        if self
+            .active_request
+            .as_ref()
+            .is_some_and(|previous| self.history.iter().any(|h| h.id == previous.job_id))
+        {
+            self.clear_activity();
+        }
+        self.active_request = Some(request.clone());
+        self.first_log = self.job.logs.len();
+        self.paused = false;
         let logs = std::mem::take(&mut self.job.logs);
         let errors = std::mem::take(&mut self.job.errors);
         self.job = JobState {
@@ -217,7 +508,7 @@ impl TrainsApp {
         self.notice = None;
         self.current_error = None;
         if kind == JobKind::Organize {
-            self.organizer_destination = self.settings.org_dst.clone();
+            self.organizer_id = None;
             self.organizer_summary = None;
             self.organizer_outcome = JobOutcome::Running;
         }
@@ -348,10 +639,92 @@ impl TrainsApp {
                     self.organizer_summary = summary.clone();
                     self.organizer_outcome = outcome;
                 }
+                self.paused = false;
+                if self.job_kind == Some(JobKind::Account) {
+                    self.verified = summary.as_ref().and_then(|s| s["verified"].as_bool());
+                } else if matches!(
+                    self.job_kind,
+                    Some(JobKind::Magazines | JobKind::TrackPlans | JobKind::DownloadMissing)
+                ) {
+                    // A download can refresh or invalidate the cookie file.
+                    self.verified = None;
+                }
+                if let Some(request) = &self.active_request {
+                    let options = &request.options;
+                    let folder = options["destination_dir"]
+                        .as_str()
+                        .or(options["base_dir"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let header = Header {
+                        id: request.job_id.clone(),
+                        at: reports::now(),
+                        kind: request.job_kind,
+                        outcome,
+                        changed_roots: reports::changed_roots(request.job_kind, options, &folder),
+                        folder,
+                        library: self.active_library,
+                        scope: self.active_scope.clone(),
+                        catalog: options["catalog_only"] == true,
+                    };
+                    if let Err(error) = reports::save(
+                        &self.data_dir,
+                        &header,
+                        request,
+                        &summary,
+                        &self.job.logs[self.first_log..],
+                    ) {
+                        self.notice = Some(format!(
+                            "Run history could not be saved: {error}. Scan again before repairing gaps."
+                        ));
+                        self.history.insert(0, header);
+                        self.restore_scan();
+                    } else {
+                        self.history.retain(|h| h.id != header.id);
+                        self.history.insert(0, header);
+                        if matches!(
+                            request.job_kind,
+                            JobKind::Organize
+                                | JobKind::DownloadMissing
+                                | JobKind::Magazines
+                                | JobKind::TrackPlans
+                        ) {
+                            self.restore_scan();
+                        }
+                    }
+                }
                 self.job.outcome = outcome;
                 self.job.summary = summary;
                 self.job.stop_requested = false;
                 self.job.message = match outcome {
+                    JobOutcome::Success if self.job_kind == Some(JobKind::Account) => {
+                        "Session verified.".into()
+                    }
+                    JobOutcome::Success
+                        if self
+                            .job
+                            .summary
+                            .as_ref()
+                            .is_some_and(|s| s["catalog_only"] == true) =>
+                    {
+                        "Preview ready. Choose items to download.".into()
+                    }
+                    JobOutcome::Success
+                        if self
+                            .job
+                            .summary
+                            .as_ref()
+                            .is_some_and(|s| s["counts"].is_object()) =>
+                    {
+                        let counts = &self.job.summary.as_ref().unwrap()["counts"];
+                        format!(
+                            "{} saved · {} existing · {} unavailable · {} unresolved",
+                            counts["saved"].as_u64().unwrap_or(0),
+                            counts["existing"].as_u64().unwrap_or(0),
+                            counts["unavailable"].as_u64().unwrap_or(0),
+                            counts["unresolved"].as_u64().unwrap_or(0)
+                        )
+                    }
                     JobOutcome::Success => "Job complete.".into(),
                     JobOutcome::NoResults => "No matching results were found.".into(),
                     JobOutcome::Failed => self.current_error.clone().unwrap_or_else(|| {
@@ -440,6 +813,7 @@ impl TrainsApp {
             .join("\n\n")
     }
     pub fn clear_activity(&mut self) {
+        self.first_log = 0;
         self.job.logs.clear();
         self.job.errors.clear();
         self.warning_count = 0;
@@ -456,8 +830,13 @@ impl TrainsApp {
         if !self.can_start_job() {
             return Err("Wait for the current job to finish before clearing the cache.".into());
         }
+        let _guard = self.lock_data()?;
         let mut count = 0;
-        for name in ["download_progress.json", "special_issues.json"] {
+        for name in [
+            "download_progress.json",
+            "special_issues.json",
+            "library-index.json",
+        ] {
             match fs::remove_file(self.data_dir.join(name)) {
                 Ok(()) => count += 1,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

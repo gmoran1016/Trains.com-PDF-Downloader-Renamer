@@ -9,16 +9,23 @@ pub enum AppPage {
     Magazines,
     TrackPlans,
     Organize,
+    Library,
 }
 
 impl AppPage {
-    pub const ALL: [Self; 3] = [Self::Magazines, Self::TrackPlans, Self::Organize];
+    pub const ALL: [Self; 4] = [
+        Self::Magazines,
+        Self::TrackPlans,
+        Self::Organize,
+        Self::Library,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Magazines => "Magazines",
             Self::TrackPlans => "Track Plans",
             Self::Organize => "Organize",
+            Self::Library => "Library",
         }
     }
 }

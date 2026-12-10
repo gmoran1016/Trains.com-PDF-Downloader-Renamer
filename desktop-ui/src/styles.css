@@ -1022,7 +1022,7 @@ input::placeholder {
   .navigation {
     grid-row: 2;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     padding: 4px 12px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
@@ -1155,5 +1155,141 @@ input::placeholder {
   .activity.expanded {
     max-height: 38dvh;
     height: clamp(150px, var(--activity-height, 220px), 38dvh);
+  }
+}
+
+.header-actions,
+.report-tools,
+.year-range {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.report-tools,
+.year-range {
+  margin: 12px 0;
+}
+.year-range label {
+  display: grid;
+  gap: 5px;
+  font-weight: 600;
+}
+.year-range input {
+  background: var(--input);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 9px 12px;
+  border-radius: 5px;
+  width: 10rem;
+  max-width: 100%;
+}
+.last-run,
+.findings {
+  margin: 24px 0;
+  overflow-wrap: anywhere;
+}
+.last-run > summary,
+.year-row > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 12px 0;
+  color: var(--blue);
+}
+.last-run {
+  border-block: 1px solid var(--line);
+  padding: 0 4px;
+}
+.last-run[open] {
+  padding-bottom: 18px;
+}
+.last-run[open] > summary {
+  margin-bottom: 12px;
+}
+.coverage-table {
+  overflow: auto;
+}
+.coverage-table table {
+  border-collapse: collapse;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.coverage-table th,
+.coverage-table td {
+  padding: 10px;
+  text-align: right;
+  border-bottom: 1px solid var(--line);
+}
+.coverage-table th:first-child {
+  text-align: left;
+}
+.coverage-table thead {
+  background: var(--hover);
+}
+.year-row {
+  border-bottom: 1px solid var(--line);
+  padding: 0 8px;
+}
+.file-list,
+.file-row,
+.dialog-body,
+.field-note {
+  overflow-wrap: anywhere;
+}
+.file-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding: 14px 0;
+}
+.file-row > div {
+  min-width: 0;
+}
+.file-row p,
+.result-status {
+  color: var(--muted);
+  font-size: 14px;
+  white-space: pre-wrap;
+}
+.file-row .button {
+  flex: none;
+}
+.file-list .report-tools input {
+  flex: 1 1 180px;
+}
+.dialog-body select {
+  max-width: 100%;
+}
+.summary-counts dt:first-letter {
+  text-transform: uppercase;
+}
+.workflow-actions .action-hint {
+  display: block;
+  text-align: right;
+  max-width: 44%;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1000px) {
+  .workflow-actions {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .workflow-actions .action-hint {
+    text-align: left;
+    max-width: 100%;
+  }
+}
+@media (max-height: 600px) {
+  .workflow-actions {
+    padding-block: 5px;
+  }
+  .workflow-actions .button {
+    min-height: 34px;
+    padding-block: 5px;
+  }
+  .workflow-actions .action-hint {
+    font-size: 13px;
   }
 }

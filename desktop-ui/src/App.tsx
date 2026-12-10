@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
+  Library,
+  History as HistoryIcon,
   FolderTree,
   Map,
   Settings as SettingsIcon,
   AlertCircle,
 } from "lucide-react";
 import { desktopInvoke, desktopListen, errorMessage } from "./desktop";
+import { History } from "./components/Reports";
+import { defaults } from "./types";
 import type { JobKind, Settings, Snapshot, WorkArea } from "./types";
 import { Button, Modal } from "./components/controls";
 import { headings, WorkflowAction, Workflows } from "./components/Workflows";
@@ -29,6 +33,7 @@ const navigation: [WorkArea, string, typeof BookOpen][] = [
   ["magazines", "Magazines", BookOpen],
   ["track-plans", "Track Plans", Map],
   ["organize", "Organize", FolderTree],
+  ["library", "Library", Library],
 ];
 export default function App() {
   const [state, setState] = useState<Snapshot | null>(null);
@@ -37,6 +42,17 @@ export default function App() {
   const [accountOpen, setAccountOpen] = useState(false);
   const [cacheOpen, setCacheOpen] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [options, setOptions] = useState({
+    magazines: defaults,
+    "track-plans": defaults,
+    organize: defaults,
+    library: defaults,
+  });
+  const scroll = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    scroll.current?.scrollTo(0, 0);
+  }, [state?.history?.[0]?.id]);
   const [working, setWorking] = useState(false);
   const [currentVersion, setCurrentVersion] = useState("");
   const [updateStatus, setUpdateStatus] = useState<UpdateCheckStatus>("idle");
@@ -46,8 +62,9 @@ export default function App() {
   const [portable, setPortable] = useState(false);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [updateProgress, setUpdateProgress] =
-    useState<DownloadProgress | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<DownloadProgress | null>(
+    null,
+  );
   const queue = useRef<Promise<void>>(Promise.resolve());
   const startupUpdateCheckStarted = useRef(false);
   const updateCheckInFlight = useRef(false);
@@ -169,7 +186,10 @@ export default function App() {
     void update.catch((error) => setError(errorMessage(error)));
     return update;
   };
-  const start = async (kind: JobKind) => {
+  const start = async (
+    kind: JobKind,
+    options: Record<string, unknown> = {},
+  ) => {
     if (working) return;
     setWorking(true);
     setError("");
@@ -179,6 +199,8 @@ export default function App() {
       // silently start with old destinations or options after a navigation save.
       const {
         base_dir,
+        library_dir,
+        selected_page,
         track_plans_dir,
         cookies_path,
         headless,
@@ -195,6 +217,8 @@ export default function App() {
         await desktopInvoke<Snapshot>("update_settings", {
           changes: {
             base_dir,
+            library_dir,
+            selected_page,
             track_plans_dir,
             cookies_path,
             headless,
@@ -209,7 +233,7 @@ export default function App() {
           },
         }),
       );
-      setState(await desktopInvoke<Snapshot>("start_job", { kind }));
+      setState(await desktopInvoke<Snapshot>("start_job", { kind, options }));
     } catch (error) {
       setError(errorMessage(error));
     } finally {
@@ -253,15 +277,21 @@ export default function App() {
             Trains.com <strong>Archive</strong>
           </span>
         </div>
-        <Button
-          data-layout-critical
-          variant="quiet"
-          onClick={() => setAccountOpen(true)}
-          aria-label="Settings"
-        >
-          <SettingsIcon size={18} />
-          <span>Settings</span>
-        </Button>
+        <div className="header-actions">
+          <Button variant="quiet" onClick={() => setHistoryOpen(true)}>
+            <HistoryIcon size={18} />
+            History
+          </Button>
+          <Button
+            data-layout-critical
+            variant="quiet"
+            onClick={() => setAccountOpen(true)}
+            aria-label="Settings"
+          >
+            <SettingsIcon size={18} />
+            <span>Settings</span>
+          </Button>
+        </div>
       </header>
       <nav className="navigation" aria-label="Work areas">
         {navigation.map(([page, label, Icon]) => (
@@ -279,7 +309,7 @@ export default function App() {
         ))}
       </nav>
       <main className="workspace" aria-label={heading}>
-        <div className="work-scroll" key={area}>
+        <div className="work-scroll" ref={scroll} key={area}>
           <div className="work-content">
             <div className="work-heading">
               <h1>{heading}</h1>
@@ -304,6 +334,14 @@ export default function App() {
               </p>
             )}
             <Workflows
+              options={options[area]}
+              setOptions={(changes) =>
+                setOptions((old) => ({
+                  ...old,
+                  [area]: { ...old[area], ...changes },
+                }))
+              }
+              start={start}
               area={area}
               settings={settings}
               state={{ ...state, busy: state.busy || working }}
@@ -321,8 +359,8 @@ export default function App() {
           area={area}
           settings={settings}
           state={{ ...state, busy: state.busy || working }}
-          start={(kind) => void start(kind)}
-          onClearCache={() => setCacheOpen(true)}
+          start={start}
+          options={options[area]}
         />
       </main>
       <Activity
@@ -332,7 +370,23 @@ export default function App() {
         stop={stop}
         onError={setError}
       />
+      <History
+        open={historyOpen}
+        setOpen={setHistoryOpen}
+        runs={state.history || []}
+        busy={state.busy || working}
+      />
       <SettingsDialog
+        verified={state.verified}
+        dataDir={state.data_dir}
+        onAccount={(action) => {
+          setAccountOpen(false);
+          void start("account", { action });
+        }}
+        onClearCache={() => {
+          setAccountOpen(false);
+          setCacheOpen(true);
+        }}
         open={accountOpen}
         setOpen={setAccountOpen}
         settings={settings}
@@ -362,7 +416,7 @@ export default function App() {
         open={cacheOpen}
         onOpenChange={setCacheOpen}
         title="Clear download cache?"
-        description="Remove the download progress and special-issue index so they can be rebuilt."
+        description="Remove download progress, the special-issue index and cached library checks."
         footer={
           <>
             <Button onClick={() => setCacheOpen(false)}>Cancel</Button>
@@ -380,7 +434,10 @@ export default function App() {
           </>
         }
       >
-        <p>Your settings, account file, logs, and downloaded PDFs are kept.</p>
+        <p>
+          Your PDFs, settings, session, track-plan mappings, journal and run
+          history are kept.
+        </p>
       </Modal>
       <Modal
         open={closeOpen}

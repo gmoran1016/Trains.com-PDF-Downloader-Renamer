@@ -240,6 +240,7 @@ def test_archive_block_waits_before_retrying(
         requests_at.append(("http", clock[0]))
         http_calls.append(url)
         response = requests.Response()
+        response._content_consumed = True  # synthetic responses have no raw socket to close
         response.url = url
         if len(http_calls) == 1:
             response.status_code = status
@@ -285,6 +286,7 @@ def test_persistent_archive_block_has_bounded_retries(monkeypatch):
     def get(url, **_kwargs):
         requests_at.append(("http", clock[0]))
         response = requests.Response()
+        response._content_consumed = True  # synthetic responses have no raw socket to close
         response.url = url
         response.status_code = 403
         return response
@@ -493,6 +495,7 @@ def test_direct_issue_download_falls_back_to_authenticated_http_when_browser_is_
     monkeypatch,
     tmp_path,
 ):
+    monkeypatch.setenv("TRAINS_MEDIA_HOSTS", "cdn.example")
     issue_url = "https://www.trains.com/mrr/magazine/october-2026/"
     driver = ModeDriver()
     driver.page_source = "<html><title>403 Forbidden</title></html>"
@@ -508,7 +511,7 @@ def test_direct_issue_download_falls_back_to_authenticated_http_when_browser_is_
         captured["issue_url"] = issue_url
         return (
             True,
-            f"{url}|{dest_dir}|{hint_prefix}|{cookies['kserv-session']}|{flat}",
+            f"{url}|{dest_dir}|{hint_prefix}|{next(c['value'] for c in cookies if c['name'] == 'kserv-session')}|{flat}",
         )
 
     downloader._fetch_pdf = fake_fetch_pdf
@@ -537,6 +540,7 @@ def test_direct_issue_download_falls_back_to_authenticated_http_when_browser_is_
 
 
 def test_issue_mode_uses_authenticated_http_when_browser_is_blocked(monkeypatch):
+    monkeypatch.setenv("TRAINS_MEDIA_HOSTS", "cdn.example")
     issue_url = "https://www.trains.com/mrr/magazine/october-2026/"
     driver = ModeDriver()
     driver.page_source = "<html><title>403 Forbidden</title></html>"
@@ -743,9 +747,10 @@ def test_special_redirect_can_be_reported_as_empty():
     ) == []
 
 
-def test_detect_download_mode_keeps_direct_downloads():
+def test_detect_download_mode_keeps_direct_downloads(monkeypatch):
     from trains_app import detect_download_mode
 
+    monkeypatch.setenv("TRAINS_MEDIA_HOSTS", "cdn.example")
     mode, href = detect_download_mode(
         ModeDriver(direct_href="https://cdn.example/MAG-MRR-OCT26.pdf")
     )
@@ -820,6 +825,7 @@ def test_download_issue_uses_current_pdf_edition_viewer(monkeypatch, tmp_path):
 
 
 def test_download_issue_passes_issue_page_to_direct_pdf_processing(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRAINS_MEDIA_HOSTS", "cdn.example")
     issue_url = "https://www.trains.com/mrr/magazine/january-2024/"
     driver = ModeDriver(direct_href="https://cdn.example/files/opaque-id.pdf")
     driver.get_cookies = lambda: []
@@ -903,7 +909,7 @@ def test_download_worker_passes_issue_page_to_parallel_pdf_processing(
         "load_progress",
         lambda: {"completed": [], "completed_scoped": [], "failed": []},
     )
-    monkeypatch.setattr(trains_app, "save_progress", lambda _progress: None)
+    monkeypatch.setattr(trains_app, "save_progress", lambda _progress, **_kwargs: None)
     monkeypatch.setattr(trains_app, "fetch_pdf", fake_fetch_pdf)
     monkeypatch.setattr(trains_app.time, "sleep", lambda *_args: None)
 

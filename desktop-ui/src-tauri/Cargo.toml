@@ -1,6 +1,6 @@
 [package]
 name = "trains-desktop"
-version = "2.0.3"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.95"
 
@@ -13,6 +13,7 @@ portable = []
 tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
+tempfile = "3.27.0"
 tauri = { version = "2.12.5", features = ["tray-icon"] }
 tauri-plugin-clipboard-manager = "2.5.0"
 serde = { version = "1.0.229", features = ["derive"] }

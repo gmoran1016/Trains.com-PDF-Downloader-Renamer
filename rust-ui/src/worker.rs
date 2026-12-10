@@ -52,6 +52,7 @@ pub enum JobKind {
     TrackPlans,
     Organize,
     DownloadMissing,
+    Account,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -280,7 +281,7 @@ enum CancelControl {
 }
 
 enum WriterCommand {
-    Cancel(Vec<u8>),
+    Control(Vec<u8>),
 }
 
 enum ReaderMessage {
@@ -337,6 +338,9 @@ impl WorkerHandle {
                 Ok(ReaderMessage::Event(event)) => {
                     if matches!(event, WorkerEvent::Completed { .. }) {
                         self.completed_seen = true;
+                        // The Python control reader may still be waiting for stdin.
+                        // End the command stream before waiting for process shutdown.
+                        self.close_cancel_sender();
                     }
                     events.push(event);
                 }
@@ -381,6 +385,21 @@ impl WorkerHandle {
         events
     }
 
+    pub fn set_paused(&self, paused: bool) -> Result<(), WorkerError> {
+        let record = serde_json::to_vec(&ControlCommand {
+            v: PROTOCOL_VERSION,
+            job_id: &self.job_id,
+            command: if paused { "pause" } else { "resume" },
+        })
+        .map_err(WorkerError::Serialize)?;
+        match &self.cancel {
+            CancelControl::Process(Some(sender)) => sender
+                .send(WriterCommand::Control(record))
+                .map_err(|_| WorkerError::InputClosed),
+            _ => Err(WorkerError::AlreadyExited),
+        }
+    }
+
     pub fn request_cancel(&mut self) -> Result<(), WorkerError> {
         if self.cancel_requested {
             return Ok(());
@@ -393,14 +412,14 @@ impl WorkerHandle {
                 if child.try_wait().map_err(WorkerError::Wait)?.is_some() {
                     return Err(WorkerError::AlreadyExited);
                 }
-                let record = serde_json::to_vec(&CancelCommand {
+                let record = serde_json::to_vec(&ControlCommand {
                     v: PROTOCOL_VERSION,
                     job_id: &self.job_id,
                     command: "cancel",
                 })
                 .map_err(WorkerError::Serialize)?;
                 sender
-                    .send(WriterCommand::Cancel(record))
+                    .send(WriterCommand::Control(record))
                     .map_err(|_| WorkerError::InputClosed)
             }
             CancelControl::Process(None) => return Err(WorkerError::AlreadyExited),
@@ -477,7 +496,7 @@ fn write_worker_input(
         output.send(ReaderMessage::WriterFailure);
         return;
     }
-    while let Ok(WriterCommand::Cancel(record)) = commands.recv() {
+    while let Ok(WriterCommand::Control(record)) = commands.recv() {
         if write_record(&mut stdin, &record).is_err() {
             output.send(ReaderMessage::WriterFailure);
             return;
@@ -494,6 +513,7 @@ fn write_record(writer: &mut impl Write, record: &[u8]) -> io::Result<()> {
 fn read_worker_output(stdout: impl Read, expected_job_id: String, output: WorkerEventSender) {
     let mut reader = BufReader::new(stdout);
     let mut completed_seen = false;
+    let mut parts = String::new();
     loop {
         let line = match read_bounded_line(&mut reader) {
             Ok(Some(line)) => line,
@@ -517,8 +537,9 @@ fn read_worker_output(stdout: impl Read, expected_job_id: String, output: Worker
                 return;
             }
         };
-        match decode_event(line, &expected_job_id) {
-            Ok(event) => {
+        match decode_stream_event(line, &expected_job_id, &mut parts) {
+            Ok(None) => continue,
+            Ok(Some(event)) => {
                 if matches!(event, WorkerEvent::Completed { .. }) {
                     completed_seen = true;
                 }
@@ -578,7 +599,16 @@ fn drain_worker_stderr(stderr: impl Read) {
     }
 }
 
+#[cfg(test)]
 fn decode_event(line: &str, expected_job_id: &str) -> Result<WorkerEvent, ()> {
+    decode_stream_event(line, expected_job_id, &mut String::new())?.ok_or(())
+}
+
+fn decode_stream_event(
+    line: &str,
+    expected_job_id: &str,
+    parts: &mut String,
+) -> Result<Option<WorkerEvent>, ()> {
     let mut deserializer = serde_json::Deserializer::from_str(line);
     let StrictValue(value) = StrictValue::deserialize(&mut deserializer).map_err(|_| ())?;
     deserializer.end().map_err(|_| ())?;
@@ -597,6 +627,22 @@ fn decode_event(line: &str, expected_job_id: &str) -> Result<WorkerEvent, ()> {
         payload.remove(key);
     }
 
+    if event == "summary-part" && has_exact_keys(&payload, &["data"]) {
+        let data = payload["data"].as_str().ok_or(())?;
+        if parts.len() + data.len() > 128 * 1024 * 1024 {
+            return Err(());
+        }
+        parts.push_str(data);
+        return Ok(None);
+    }
+    if !parts.is_empty() {
+        if event != "completed" || payload.contains_key("summary") {
+            return Err(());
+        }
+        let StrictValue(summary) = serde_json::from_str(parts).map_err(|_| ())?;
+        payload.insert("summary".into(), summary);
+        parts.clear();
+    }
     match event {
         "started" if payload.is_empty() => Ok(WorkerEvent::Started),
         "log" if has_exact_keys(&payload, &["level", "message"]) => {
@@ -636,6 +682,7 @@ fn decode_event(line: &str, expected_job_id: &str) -> Result<WorkerEvent, ()> {
         }
         _ => Err(()),
     }
+    .map(Some)
 }
 
 fn decode_progress(payload: &Map<String, Value>) -> Result<WorkerEvent, ()> {
@@ -800,7 +847,7 @@ impl<'de> Deserialize<'de> for StrictValue {
 }
 
 #[derive(Serialize)]
-struct CancelCommand<'a> {
+struct ControlCommand<'a> {
     v: u64,
     job_id: &'a str,
     command: &'static str,
@@ -1093,6 +1140,38 @@ mod tests {
         ));
         assert!(
             matches!(empty, WorkerEvent::Progress { per_magazine: Some(map), .. } if map.is_empty())
+        );
+    }
+}
+
+#[cfg(test)]
+mod report_stream_tests {
+    use super::*;
+    #[test]
+    fn fragmented_summary_is_scoped_and_reassembled() {
+        let mut parts = String::new();
+        for data in [r#"{"items":["#, "1]}"] {
+            let line = serde_json::json!({"v":1,"job_id":"a","event":"summary-part","data":data})
+                .to_string();
+            assert!(decode_stream_event(&line, "b", &mut parts).is_err());
+            assert!(
+                decode_stream_event(&line, "a", &mut parts)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let event = decode_stream_event(
+            r#"{"v":1,"job_id":"a","event":"completed","outcome":"success"}"#,
+            "a",
+            &mut parts,
+        )
+        .unwrap();
+        assert_eq!(
+            event,
+            Some(WorkerEvent::Completed {
+                outcome: JobOutcome::Success,
+                summary: Some(serde_json::json!({"items":[1]}))
+            })
         );
     }
 }

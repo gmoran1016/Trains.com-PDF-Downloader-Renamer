@@ -6,3 +6,5 @@ pub mod requests;
 pub mod settings;
 pub mod worker;
 pub mod worker_bundle;
+
+pub mod reports;

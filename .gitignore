@@ -34,6 +34,12 @@ session_cookies.pkl
 settings.json
 download_progress.json
 special_issues.json
+track_plans.json
+library-index.json
+organize-journal.jsonl
+.state.lock
+/runs/
+.pytest-tmp-*/
 *.log
 .coverage
 coverage.xml

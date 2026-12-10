@@ -119,7 +119,7 @@ for (const [width, height] of [
         await expect(
           page.getByRole("button", { name: "Stop job", exact: true }),
         ).toBeVisible();
-        for (const work of ["Magazines", "Track Plans", "Organize"]) {
+        for (const work of ["Magazines", "Track Plans", "Organize", "Library"]) {
           await page.getByRole("button", { name: work, exact: true }).click();
           const controls = page.locator("[data-layout-critical]");
           for (const control of await controls.all()) {
@@ -171,6 +171,7 @@ test("settings dialog remains usable and supports keyboard dismissal", async ({
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Account & appearance" });
   await expect(dialog).toBeVisible();
+  await page.getByText("Advanced session settings").click();
   await page
     .getByLabel("Cookie file path", { exact: true })
     .fill("D:/New cookies/session.json");
@@ -444,7 +445,7 @@ test("workflow options, account path and separate destinations are sent before t
   await page.getByLabel("Newest issues first", { exact: true }).uncheck();
   await page.getByLabel("Include special issues", { exact: true }).uncheck();
   await page
-    .getByLabel("Test mode (first 3 archive pages)", { exact: true })
+    .getByLabel("First 3 archive pages", { exact: true })
     .check();
   await page.getByRole("button", { name: "Clear all", exact: true }).click();
   await page.getByRole("checkbox", { name: /^Model Railroader/ }).check();
@@ -453,6 +454,7 @@ test("workflow options, account path and separate destinations are sent before t
     .fill("D:/My magazines");
   await page.keyboard.press("Tab");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByText("Advanced session settings").click();
   await page
     .getByLabel("Cookie file path", { exact: true })
     .fill("D:/Account/shared.json");

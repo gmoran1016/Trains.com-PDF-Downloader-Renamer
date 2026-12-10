@@ -21,6 +21,7 @@ const COOKIES_FILE: &str = "session_cookies.json";
 #[serde(default)]
 pub struct Settings {
     pub base_dir: String,
+    pub library_dir: String,
     pub track_plans_dir: String,
     pub cookies_path: String,
     pub headless: bool,
@@ -55,6 +56,7 @@ impl Settings {
         let downloads = home.join("Downloads");
 
         Self {
+            library_dir: path_string(&downloads.join("TrainsMagazines")),
             base_dir: path_string(&downloads.join("TrainsMagazines")),
             track_plans_dir: path_string(&downloads.join("TrainsTrackPlans")),
             cookies_path: path_string(&data_dir.join(COOKIES_FILE)),
@@ -116,6 +118,7 @@ impl Settings {
                 };
             }
         };
+        let library_is_set = value.get("library_dir").is_some();
         let cookies_path_is_set = value.get("cookies_path").is_some();
         let mut settings: Settings = match serde_json::from_value(value) {
             Ok(settings) => settings,
@@ -129,6 +132,9 @@ impl Settings {
                 };
             }
         };
+        if !library_is_set {
+            settings.library_dir = settings.base_dir.clone();
+        }
         if !cookies_path_is_set {
             settings.cookies_path = defaults.cookies_path;
         }

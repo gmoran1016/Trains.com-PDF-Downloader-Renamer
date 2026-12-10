@@ -25,6 +25,12 @@ Worker stdout is reserved for protocol records. Diagnostics go to the existing a
 | `organize` | `source_dir` (string), `destination_dir` (string), `hint_prefix` (string or null) |
 | `download-missing` | `prefix` (string), `archive_url` (string), `missing_by_year` (object from year strings to month-name arrays), `destination_dir` (string), `cookies_path` (string or null), `headless` (boolean) |
 
+### Extended desktop options
+
+Both ends ship together. Account takes `action` (check, sign_in or refresh) and `cookies_path`. Magazine and plan jobs accept catalog_only and selected_urls. Magazine filters include start_year, end_year, recent_only, new_only and max_pages. Plans accept full_scan. Organize accepts mode (scan, preview, copy or move), preview_copy, stamp_metadata, force_recheck and optional year limits. Missing downloads accept include_specials, selected_urls, max_pages and a read-only organize request under refresh. The resulting coverage is returned under refreshed.
+
+Pause and resume use the same envelope as cancel with command set to pause or resume. Operations cooperate at safe boundaries. Stop releases paused work for cancellation.
+
 ### Cancel
 
 ```json
@@ -43,6 +49,7 @@ Every event has `v: 1`, the matching `job_id`, and an `event` name.
 | `log` | `level` (`debug`, `info`, `warning`, or `error`) and `message` (string). |
 | `progress` | Optional overall `done` and `total` (both non-negative integers), `message` (the existing status and ETA text), and `per_magazine` (map from publication name to `{ "done": integer, "total": integer }`). Per-publication ETA is not synthesized. |
 | `error` | `message` (sanitized string). A later `completed` event is still required. |
+| `summary-part` | Ordered data strings containing fragments of one JSON summary. Concatenate and parse at completion. The controller limits reassembly to 128 MiB. |
 | `completed` | `outcome` (`success`, `no-results`, `failed`, or `cancelled`) and optional job-specific `summary` object. |
 
 Example progress event:
@@ -52,3 +59,5 @@ Example progress event:
 ```
 
 For Organize, `summary` contains `moved`, `already_correct`, `unrecognized`, `corrupt`, `conflicts`, `metadata_stamped`, `report` (string array), `missing_by_prefix_year` (map from publication prefix to year to month-name arrays), and `scan_complete` (boolean). Partial values remain present when the outcome is `failed` or `cancelled`. An incomplete scan is `failed` even if it found partial results; `no-results` means a completed scan found no matching work. Rust must not offer Download Missing when `scan_complete` is false.
+
+Download summaries include item status, counts and discovery completeness. Use these fields for actions. Legacy log text still supplies display severity. Organizer summaries include file decisions, inventory, coverage, timestamps and cache statistics. Large summaries use summary-part records followed by completed without an inline summary.

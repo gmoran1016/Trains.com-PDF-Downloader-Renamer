@@ -4544,7 +4544,7 @@ dependencies = [
 
 [[package]]
 name = "trains-com-downloader"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4553,7 +4553,7 @@ dependencies = [
 
 [[package]]
 name = "trains-desktop"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "rfd",
  "serde",
@@ -4564,6 +4564,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "trains-com-downloader",
 ]

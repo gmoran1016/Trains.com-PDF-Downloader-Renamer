@@ -53,6 +53,7 @@ pub fn build_request(
     job_id: String,
 ) -> Result<WorkerRequest, String> {
     let options = match kind {
+        JobKind::Account => json!({"action":"check","cookies_path":settings.cookies_path}),
         JobKind::Magazines => {
             if settings.base_dir.trim().is_empty() {
                 return Err("Choose a magazine destination folder.".into());
@@ -108,4 +109,136 @@ pub fn build_request(
         job_kind: kind,
         options,
     })
+}
+
+pub fn has_gaps(summary: &Value, outcome: JobOutcome) -> bool {
+    outcome == JobOutcome::Success
+        && summary["scan_complete"] == true
+        && summary["missing_by_prefix_year"]
+            .as_object()
+            .is_some_and(|map| {
+                map.iter().any(|(prefix, years)| {
+                    PREFIXES.iter().any(|(p, _)| p == prefix)
+                        && years.as_object().is_some_and(|years| {
+                            years
+                                .values()
+                                .any(|m| m.as_array().is_some_and(|m| !m.is_empty()))
+                        })
+                })
+            })
+}
+
+/// The UI selects a subset. Archive URLs and destination roots always come from trusted settings.
+pub fn configured_request(
+    kind: JobKind,
+    s: &Settings,
+    organizer: Option<(&Value, JobOutcome)>,
+    id: String,
+    mut choices: Value,
+    library: bool,
+) -> Result<WorkerRequest, String> {
+    let map = choices.as_object_mut().ok_or("Expected job options.")?;
+    let allowed: &[&str] = match kind {
+        JobKind::Magazines => &[
+            "catalog_only",
+            "selected_urls",
+            "start_year",
+            "end_year",
+            "recent_only",
+            "new_only",
+            "max_pages",
+        ],
+        JobKind::TrackPlans => &["catalog_only", "selected_urls", "full_scan"],
+        JobKind::Account => &["action"],
+        JobKind::Organize => &[
+            "mode",
+            "stamp_metadata",
+            "force_recheck",
+            "start_year",
+            "end_year",
+            "preview_copy",
+        ],
+        JobKind::DownloadMissing => &[
+            "prefix",
+            "missing_by_year",
+            "include_specials",
+            "selected_urls",
+            "max_pages",
+        ],
+    };
+    if map.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err("Unsupported job option.".into());
+    }
+    let mut settings = s.clone();
+    if library {
+        settings.org_src = s.library_dir.clone();
+        settings.org_dst = s.library_dir.clone();
+        settings.org_prefix = "Auto-detect".into();
+        if kind == JobKind::Organize && map.get("mode").and_then(Value::as_str) != Some("scan") {
+            return Err("Library scans must be read-only.".into());
+        }
+    }
+    let mut request = if kind == JobKind::DownloadMissing {
+        let (summary, outcome) = organizer.ok_or("Scan this collection first.")?;
+        if outcome != JobOutcome::Success || summary["scan_complete"] != true {
+            return Err("Run a complete scan first.".into());
+        }
+        let gaps = &summary["missing_by_prefix_year"];
+        let prefix = map
+            .remove("prefix")
+            .and_then(|v| v.as_str().map(String::from))
+            .or_else(|| missing_target(summary).map(|(p, _, _)| p.to_owned()))
+            .ok_or("Choose one publication.")?;
+        let years = map
+            .remove("missing_by_year")
+            .unwrap_or_else(|| gaps[&prefix].clone());
+        for (year, months) in years.as_object().ok_or("Choose missing issues.")? {
+            let known = gaps[&prefix][year]
+                .as_array()
+                .ok_or("This year was not scanned.")?;
+            if months
+                .as_array()
+                .is_none_or(|values| values.iter().any(|v| !known.contains(v)))
+            {
+                return Err("Select only gaps from the current scan.".into());
+            }
+        }
+        let subset =
+            json!({"scan_complete":true,"missing_by_prefix_year":{(prefix.clone()):years}});
+        let root = std::path::PathBuf::from(&settings.org_dst);
+        // Respect existing publication subfolders. An organizer may also use a flat year tree.
+        if root.join(&prefix).is_dir()
+            || (library && settings.org_dst == settings.base_dir && !root.ends_with(&prefix))
+        {
+            settings.org_dst = root.join(&prefix).to_string_lossy().into_owned();
+        }
+        let mut r = if years.as_object().is_some_and(|m| m.is_empty())
+            && map.get("include_specials") == Some(&Value::Bool(true))
+        {
+            let (_, url) = PREFIXES
+                .iter()
+                .find(|(p, _)| *p == prefix)
+                .ok_or("Choose a supported publication.")?;
+            if !gaps[&prefix].is_object() || settings.org_dst.trim().is_empty() {
+                return Err("Choose a scanned publication and an archive folder.".into());
+            }
+            WorkerRequest {
+                job_id: id,
+                job_kind: kind,
+                options: json!({"prefix":prefix,"archive_url":url,
+                "missing_by_year":{},"destination_dir":settings.org_dst,"cookies_path":settings.cookies_path,
+                "headless":settings.org_headless}),
+            }
+        } else {
+            build_request(kind, &settings, Some((&subset, outcome)), id)?
+        };
+        r.options["refresh"] = json!({"source_dir":root,"destination_dir":root,"hint_prefix":summary.get("hint_prefix").cloned().unwrap_or(Value::Null),"mode":"scan","start_year":summary.get("start_year"),"end_year":summary.get("end_year")});
+        r
+    } else {
+        build_request(kind, &settings, organizer, id)?
+    };
+    for (key, value) in map.iter() {
+        request.options[key] = value.clone();
+    }
+    Ok(request)
 }
