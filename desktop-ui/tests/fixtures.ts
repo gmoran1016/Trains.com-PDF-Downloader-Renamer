@@ -2,7 +2,8 @@ import type { Page } from "@playwright/test";
 export async function desktopFixture(
   page: Page,
   options: {
-    report?: "library" | "catalog";
+    offlineFolder?: boolean;
+    report?: "library" | "catalog" | "plans" | "metadata";
     dark?: boolean;
     outcome?: string;
     expanded?: boolean;
@@ -16,6 +17,8 @@ export async function desktopFixture(
     installError?: string;
     holdInstall?: boolean;
     portable?: boolean;
+    launchAtLogin?: boolean;
+    schedule?: boolean;
   } = {},
 ) {
   await page.addInitScript((options) => {
@@ -46,6 +49,7 @@ export async function desktopFixture(
       activity_height: 340,
       activity_collapsed: !options.expanded,
       dark_mode: !!options.dark,
+      sync_frequency: options.schedule ? "weekly" : "off",
     };
     const summary = options.summary
       ? {
@@ -89,6 +93,14 @@ export async function desktopFixture(
       can_download_missing: !!summary && !options.incomplete,
       notice: null,
       tray_available: true,
+      launch_at_login: options.launchAtLogin,
+      schedule: options.schedule
+        ? {
+            next_at: Date.now() + 3600000,
+            running: false,
+            message: "Sign in to Trains.com to resume automatic downloads.",
+          }
+        : null,
     };
     const activityEntries = options.activityEntries ?? 260;
     let logs = Array.from({ length: activityEntries }, (_, index) => ({
@@ -141,15 +153,17 @@ export async function desktopFixture(
       current.error_count = 0;
       current.warning_count = 2;
     }
-    const library = options.report === "library";
+    const metadata = options.report === "metadata";
+    const library = options.report === "library" || metadata;
+    const plans = options.report === "plans";
     const header = {
       id: "job-example",
       kind: library ? "organize" : "track-plans",
       at: 1796760000000,
       outcome: "success",
-      folder: "D:/Library",
+      folder: plans ? settings.track_plans_dir : "D:/Library",
       library,
-      catalog: !library,
+      catalog: !library && !plans,
     };
     const inventory = [
       {
@@ -161,12 +175,52 @@ export async function desktopFixture(
         metadata: { "/Title": "January issue" },
       },
     ];
-    const details = library
+    const metadataReport = {
+      mode: "audit",
+      scan_complete: !options.incomplete,
+      scanned: 2,
+      scanned_at: "2026-12-14T01:00:00+00:00",
+      dest_dir: settings.library_dir,
+      counts: { ready: 1, restorable: 1, missing_title: 1, inconsistent: 1 },
+      items: [
+        {
+          source: "D:/Library/MRR/2024/January.pdf",
+          status: "ready",
+          repairable: true,
+          findings: ["missing_title", "inconsistent"],
+          info: { "/Title": "" },
+          xmp: { "/Title": "January issue" },
+          target_info: { "/Title": "January issue" },
+          target_xmp: { "/Title": "January issue" },
+        },
+        {
+          source: "D:/Library/MRR/2024/February.pdf",
+          status: "healthy",
+          restorable: true,
+          info: { "/Title": "February issue" },
+          xmp: { "/Title": "February issue" },
+          target_info: { "/Title": "" },
+          target_xmp: { "/Title": "February issue" },
+        },
+      ],
+    };
+    const scanReport = library
       ? {
           mode: "scan",
           scan_complete: true,
           scanned: 1,
           dest_dir: "D:/Library",
+          health_history: [
+            { at: "2026-12-12T12:01:01Z", files: 1, changes: 1 },
+            { at: "2026-12-11T12:01:01Z", files: 2, changes: 0 },
+          ],
+          changes: [
+            {
+              source: "D:/Library/old.pdf",
+              status: "deleted",
+              before: "abc123",
+            },
+          ],
           inventory,
           items: inventory,
           coverage: [
@@ -176,6 +230,10 @@ export async function desktopFixture(
               schedule: "known monthly",
               present: ["January"],
               missing: ["February", "March"],
+              damaged: ["February"],
+              unavailable: ["April"],
+              intentional: ["May"],
+              review: ["June"],
             },
             {
               prefix: "CTR",
@@ -206,13 +264,14 @@ export async function desktopFixture(
             },
           ],
         };
+    const details = metadata ? metadataReport : scanReport;
     if (options.report) {
       current.settings.selected_page = library ? "library" : "track-plans";
       Object.assign(current, {
         history: [header],
         organizer_id: library ? header.id : null,
         organizer_summary: library ? details : null,
-        can_download_missing: library,
+        can_download_missing: library && !metadata,
       });
     }
     const listeners = new Map<string, Set<(value: unknown) => void>>();
@@ -255,6 +314,45 @@ export async function desktopFixture(
       },
       invoke: async (command: string, args: Record<string, unknown> = {}) => {
         records.push({ command, args });
+        if (command === "get_report" && plans) {
+          const plan = {
+            title: "Valley Junction",
+            path: header.folder + "/yard.pdf",
+            scale: "HO",
+            dimensions: "4′ × 8′",
+            status: "indexed",
+          };
+          return {
+            header,
+            summary: {
+              mode: "plan-library",
+              duplicates: 1,
+              items: [
+                {
+                  ...plan,
+                  thumbnail: document
+                    .createElement("canvas")
+                    .toDataURL("image/jpeg"),
+                },
+                {
+                  ...plan,
+                  path: header.folder + "/copy.pdf",
+                  status: "duplicate",
+                  duplicate_of: plan.path,
+                },
+                ...Array.from({ length: 11 }, (_, n) => ({
+                  title: "Mill " + n,
+                  path: header.folder + "/mill-" + n + ".pdf",
+                  scale: "N",
+                  dimensions: "5 × 9 feet",
+                  status: "indexed",
+                })),
+              ],
+            },
+            options: { library_scan: true },
+            logs: [],
+          };
+        }
         if (command === "get_report")
           return { header, summary: details, options: {}, logs: [] };
         if (
@@ -288,7 +386,12 @@ export async function desktopFixture(
           emit();
           return structuredClone(current);
         }
-        if (command === "readiness") return { chrome: true, writable: true };
+        if (command === "readiness")
+          return {
+            chrome: true,
+            writable: true,
+            available: !options.offlineFolder,
+          };
         if (command === "pause_job") {
           current.paused = !!args.paused;
           emit();

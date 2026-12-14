@@ -13,6 +13,7 @@ export interface Settings {
   newest_first: boolean;
   include_specials: boolean;
   selected_magazines: string[];
+  sync_frequency?: "off" | "weekly" | "monthly";
   org_src: string;
   org_dst: string;
   org_prefix: string;
@@ -43,12 +44,27 @@ export interface OrganizerSummary {
   journal_path?: string;
   items?: Item[];
   inventory?: Item[];
+  start_year?: number | null;
+  end_year?: number | null;
+  catalog_dates?: Record<string, string>;
+  health_history?: { at: string; files: number; changes: number }[];
+  changes?: {
+    source: string;
+    status: string;
+    before?: string;
+    after?: string;
+  }[];
   coverage?: {
     prefix: string;
     year: string;
     schedule: string;
     present: string[];
     missing: string[];
+    review?: string[];
+    damaged?: string[];
+    unavailable?: string[];
+    intentional?: string[];
+    combined?: Record<string, string[]>;
   }[];
   counts?: Record<string, number>;
   catalog_only?: boolean;
@@ -119,6 +135,12 @@ export const defaults: Options = {
 };
 export type Start = (kind: JobKind, options?: Record<string, unknown>) => void;
 export interface Snapshot {
+  schedule?: {
+    next_at: number;
+    running: boolean;
+    message: string | null;
+  } | null;
+  launch_at_login?: boolean | null;
   history?: Run[];
   organizer_id?: string | null;
   paused?: boolean;

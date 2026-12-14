@@ -52,8 +52,9 @@ class JobControl(threading.Event):
 
 EXTRAS = {
     "magazines": {"catalog_only", "selected_urls", "start_year", "end_year", "recent_only", "new_only", "max_pages"},
-    "track-plans": {"catalog_only", "selected_urls", "full_scan"},
-    "organize": {"mode", "stamp_metadata", "force_recheck", "start_year", "end_year", "preview_copy"},
+    "track-plans": {"catalog_only", "selected_urls", "full_scan", "library_scan"},
+    "organize": {"mode", "stamp_metadata", "force_recheck", "start_year", "end_year", "preview_copy",
+                 "metadata_preview", "metadata_selection", "catalog_prefix", "cookies_path", "gap_change"},
     "download-missing": {"include_specials", "selected_urls", "max_pages"},
     "account": set(),
 }
@@ -178,7 +179,23 @@ def _validate_job_options(command: StartCommand) -> None:
         elif key == "max_pages":
             valid = type(value) is int and 1 <= value <= 5000
         elif key == "mode":
-            valid = value in ("move", "copy", "scan", "preview")
+            valid = value in ("move", "copy", "scan", "preview", "audit", "repair", "restore")
+        elif key == "metadata_preview":
+            valid = isinstance(value, str) and bool(value)
+        elif key == "metadata_selection":
+            valid = isinstance(value, list) and bool(value) and all(type(i) is int and i >= 0 for i in value)
+        elif key == "cookies_path":
+            valid = value is None or isinstance(value, str)
+        elif key == "catalog_prefix":
+            valid = value in ("MRR", "TRN", "CTR", "GRW", "CTT")
+        elif key == "gap_change":
+            import calendar
+            valid = (isinstance(value, dict) and set(value) == {"prefix", "year", "month", "reason"}
+                     and value["prefix"] in ("MRR", "TRN", "CTR", "GRW", "CTT")
+                     and isinstance(value["year"], str) and len(value["year"]) == 4
+                     and value["year"].isdecimal() and 1800 <= int(value["year"]) <= 2200
+                     and value["month"] in list(calendar.month_name)[1:]
+                     and value["reason"] in ("intentional", "unavailable", "retry", "reset"))
         elif key == "selected_urls":
             valid = value is None or (isinstance(value, list) and all(
                 isinstance(url, str) and url.startswith("https://") for url in value
@@ -207,6 +224,14 @@ def _validate_job_options(command: StartCommand) -> None:
         ):
             raise ProtocolError("magazines must be a list of publication names")
     if command.job_kind == "organize":
+        mode = options.get("mode")
+        if mode in ("audit", "repair", "restore") and options["source_dir"] != options["destination_dir"]:
+            raise ProtocolError("Metadata jobs must target one library")
+        for field in ("metadata_preview", "metadata_selection"):
+            if (field in options) != (mode in ("repair", "restore")):
+                raise ProtocolError("Select files from a metadata preview before applying")
+        if mode != "scan" and {"catalog_prefix", "gap_change", "cookies_path"} & options.keys():
+            raise ProtocolError("Catalog comparisons and gap choices require a library scan")
         hint_prefix = options["hint_prefix"]
         if hint_prefix is not None and not isinstance(hint_prefix, str):
             raise ProtocolError("hint_prefix must be a string or null")

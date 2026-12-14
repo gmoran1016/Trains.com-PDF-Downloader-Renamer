@@ -89,6 +89,65 @@ def test_preview_limits_year_and_does_not_stamp_or_download(browser, tmp_path):
     assert browser.inspected == []
 
 
+def test_new_only_retries_corrupt_and_indexes_once(browser, tmp_path, monkeypatch):
+    links = [ARCHIVE + month + "-2024/" for month in ("january", "february", "march")]
+    browser.links[ARCHIVE] = links
+    root = tmp_path / "MRR" / "2024"
+    pdf(root / "MRR-02-February-2024.pdf")
+    pdf(root / "MRR-03-March-2024.pdf")
+    damaged = root / "MRR-01-January-2024.pdf"
+    damaged.write_bytes(b"broken")
+    from unittest.mock import patch
+    monkeypatch.setattr(app, "fetch_pdf", lambda *args, **kw: (False, "read-only"))
+    for preview in [True, False]:
+        with patch.object(app, "_index_existing_downloads", wraps=app._index_existing_downloads) as index:
+            worker = magazines(tmp_path, new_only=True, catalog_only=preview)
+            worker.run()
+            assert worker.result["counts"]["existing"] == 2
+            assert worker.result["counts"]["available" if preview else "unavailable"] == 1
+            assert index.call_count == 1
+    assert browser.inspected == links[:1]
+    assert damaged.read_bytes() == b"broken"
+
+
+def test_regular_download_indexes_once_per_destination(browser, tmp_path, monkeypatch):
+    from unittest.mock import patch
+    browser.links[ARCHIVE] = [ARCHIVE + month + "-2024/" for month in ("january", "february")]
+    for name in ("MRR-01-January-2024.pdf", "MRR-02-February-2024.pdf"):
+        pdf(tmp_path / "MRR" / name)
+    with patch.object(app, "_index_existing_downloads", wraps=app._index_existing_downloads) as index:
+        worker = magazines(tmp_path)
+        worker.run()
+        assert worker.result["counts"]["existing"] == 2
+        assert index.call_count == 1
+
+
+def test_new_only_respects_excluded_gaps_and_can_retry_unavailable(browser, tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "_BASE_DIR", str(tmp_path/"settings"))
+    root = tmp_path / "library"
+    pdf(root/"MRR"/"MRR-March-2024.pdf")
+    for month, reason in (("January","intentional"), ("February","retry")):
+        app.organize_pdfs(root, root, mode="scan",
+                          gap_change=dict(prefix="MRR",year="2024",month=month,reason=reason))
+    jan, feb = (ARCHIVE + m + "-2024/" for m in ("january","february"))
+    browser.links[ARCHIVE] = [jan, feb]
+    monkeypatch.setattr(app,"load_progress",lambda:dict(completed=[], unavailable_scoped=[
+        app.progress_key(feb,str(root/"MRR"),False)]))
+    worker = magazines(root, new_only=True, recent_only=True, catalog_only=True)
+    worker.run()
+    assert [r["status"] for r in worker.result["items"]] == ["unavailable","available"]
+    assert "Excluded" in worker.result["items"][0]["detail"]
+
+
+def test_background_login_failure_is_actionable_and_never_prompts(browser, tmp_path):
+    browser.logged_in=False
+    worker = magazines(tmp_path, new_only=True, recent_only=True)
+    worker.headless=True
+    worker.run()
+    assert worker.outcome == app.OUTCOME_FAILED
+    assert worker.result["auth_required"] is True and not browser.manual
+
+
 def test_selected_retry_and_new_only_skip_saved_and_unavailable(browser, tmp_path, monkeypatch):
     a, b = ARCHIVE + "january-2024/", ARCHIVE + "february-2024/"
     browser.links[ARCHIVE] = [a, b]

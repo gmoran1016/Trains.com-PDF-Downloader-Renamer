@@ -175,6 +175,7 @@ impl TrainsApp {
             "newest_first",
             "include_specials",
             "selected_magazines",
+            "sync_frequency",
             "org_src",
             "org_dst",
             "org_prefix",
@@ -194,8 +195,11 @@ impl TrainsApp {
         for (key, value_change) in changes {
             value[key] = value_change.clone();
         }
-        let updated: Settings =
+        let mut updated: Settings =
             serde_json::from_value(value).map_err(|_| "Settings contain an invalid value.")?;
+        if updated.sync_frequency != self.settings.sync_frequency {
+            updated.sync_since = reports::now().max(self.settings.sync_since.saturating_add(1));
+        }
         if !updated.activity_height.is_finite()
             || !(48.0..=1_000.0).contains(&updated.activity_height)
             || !updated.window_width.is_finite()
@@ -277,7 +281,7 @@ impl TrainsApp {
             self.organizer_outcome = outcome;
         }
     }
-    fn lock_data(&self) -> Result<fs::File, String> {
+    pub fn lock_data(&self) -> Result<fs::File, String> {
         fs::create_dir_all(&self.data_dir).map_err(|_| "Cannot access the data folder.")?;
         let file = fs::OpenOptions::new()
             .create(true)
@@ -337,6 +341,33 @@ impl TrainsApp {
     }
     pub fn start_job(&mut self, kind: JobKind) -> Result<(), String> {
         self.start_with_options(kind, json!({}))
+    }
+    pub fn start_scheduled_magazines(&mut self) -> Result<(), String> {
+        if !self.can_start_job() {
+            return Err("Wait for the current job to finish.".into());
+        }
+        // Keep the manual download controls and active work area unchanged.
+        let settings = Settings {
+            headless: true,
+            test_mode: false,
+            newest_first: true,
+            ..self.settings.clone()
+        };
+        self.sequence += 1;
+        let request = requests::configured_request(
+            JobKind::Magazines,
+            &settings,
+            None,
+            format!(
+                "sync-{}-{}-{}",
+                reports::now(),
+                std::process::id(),
+                self.sequence
+            ),
+            json!({"new_only": true, "recent_only": true}),
+            false,
+        )?;
+        self.launch(request, false)
     }
     pub fn start_with_options(&mut self, kind: JobKind, mut options: Value) -> Result<(), String> {
         if !self.can_start_job() {
@@ -645,9 +676,16 @@ impl TrainsApp {
                 } else if matches!(
                     self.job_kind,
                     Some(JobKind::Magazines | JobKind::TrackPlans | JobKind::DownloadMissing)
-                ) {
+                ) && !self
+                    .active_request
+                    .as_ref()
+                    .is_some_and(|r| r.options["library_scan"] == true)
+                {
                     // A download can refresh or invalidate the cookie file.
-                    self.verified = None;
+                    self.verified = summary
+                        .as_ref()
+                        .filter(|s| s["auth_required"] == true)
+                        .map(|_| false);
                 }
                 if let Some(request) = &self.active_request {
                     let options = &request.options;
@@ -714,7 +752,7 @@ impl TrainsApp {
                             .job
                             .summary
                             .as_ref()
-                            .is_some_and(|s| s["counts"].is_object()) =>
+                            .is_some_and(|s| s["counts"]["saved"].is_number()) =>
                     {
                         let counts = &self.job.summary.as_ref().unwrap()["counts"];
                         format!(

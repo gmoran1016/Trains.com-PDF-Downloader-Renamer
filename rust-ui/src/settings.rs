@@ -17,6 +17,15 @@ use crate::model::AppPage;
 const SETTINGS_FILE: &str = "settings.json";
 const COOKIES_FILE: &str = "session_cookies.json";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncFrequency {
+    #[default]
+    Off,
+    Weekly,
+    Monthly,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -29,6 +38,8 @@ pub struct Settings {
     pub newest_first: bool,
     pub include_specials: bool,
     pub selected_magazines: Vec<String>,
+    pub sync_frequency: SyncFrequency,
+    pub sync_since: u64,
     pub org_src: String,
     pub org_dst: String,
     pub org_prefix: String,
@@ -64,6 +75,8 @@ impl Settings {
             test_mode: false,
             newest_first: true,
             include_specials: true,
+            sync_frequency: SyncFrequency::Off,
+            sync_since: 0,
             selected_magazines: vec![
                 "Model Railroader".to_owned(),
                 "Trains Magazine".to_owned(),
@@ -153,6 +166,12 @@ impl Settings {
             Ok(bytes) => {
                 let existing: Settings = serde_json::from_slice(&bytes)
                     .map_err(|_| SettingsError::InvalidExistingFile)?;
+                // A resize in an older window must not reactivate a schedule
+                // the user disabled in a newer one.
+                if existing.sync_since > output.sync_since {
+                    output.sync_since = existing.sync_since;
+                    output.sync_frequency = existing.sync_frequency;
+                }
                 for (key, value) in existing.extra {
                     output.extra.entry(key).or_insert(value);
                 }

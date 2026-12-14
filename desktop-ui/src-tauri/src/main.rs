@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod startup;
+mod sync;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -13,14 +16,19 @@ use tauri::{
     tray::TrayIconBuilder,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use trains_com_downloader::{
     app::{ActivityPage, Snapshot, TrainsApp},
+    reports::now,
     worker::{EmbeddedWorkerLauncher, JobKind, WorkerLauncher},
 };
 
 struct DesktopState {
     core: Mutex<TrainsApp>,
+    data_dir: PathBuf,
+    schedule: Mutex<Option<sync::Schedule>>,
+    launch_at_login: Mutex<Option<bool>>,
     quit_after_worker: Mutex<bool>,
     tray_available: Mutex<bool>,
     pending_size: Mutex<Option<(f64, f64, Instant)>>,
@@ -30,6 +38,8 @@ struct DesktopSnapshot {
     #[serde(flatten)]
     core: Snapshot,
     tray_available: bool,
+    schedule: Option<sync::Schedule>,
+    launch_at_login: Option<bool>,
 }
 type CommandResult<T> = Result<T, String>;
 
@@ -37,6 +47,8 @@ fn snapshot(state: &DesktopState) -> DesktopSnapshot {
     DesktopSnapshot {
         core: state.core.lock().expect("application state").snapshot(),
         tray_available: *state.tray_available.lock().expect("tray state"),
+        schedule: state.schedule.lock().expect("schedule").clone(),
+        launch_at_login: *state.launch_at_login.lock().expect("login state"),
     }
 }
 fn publish(app: &tauri::AppHandle) {
@@ -68,12 +80,33 @@ async fn update_settings(
     app: tauri::AppHandle,
     state: State<'_, DesktopState>,
     changes: Value,
+    launch_at_login: Option<bool>,
 ) -> CommandResult<DesktopSnapshot> {
-    state
-        .core
-        .lock()
-        .map_err(|_| "Settings are unavailable.")?
-        .update_settings(changes)?;
+    {
+        let mut core = state.core.lock().map_err(|_| "Settings are unavailable.")?;
+        let previous_frequency = core.settings().sync_frequency;
+        let previous_login = *state.launch_at_login.lock().expect("login state");
+        if let Some(requested) = launch_at_login {
+            startup::set(requested)?;
+        }
+        if let Err(error) = core.update_settings(changes) {
+            if launch_at_login.is_some()
+                && let Some(previous) = previous_login
+                && startup::set(previous).is_err()
+            {
+                *state.launch_at_login.lock().expect("login state") = startup::enabled();
+                return Err(format!("{error}. Check Windows startup settings."));
+            }
+            return Err(error);
+        }
+        if launch_at_login.is_some() {
+            *state.launch_at_login.lock().expect("login state") = startup::enabled();
+        }
+        if previous_frequency != core.settings().sync_frequency {
+            *state.schedule.lock().expect("schedule") =
+                sync::Schedule::load(&state.data_dir, core.settings());
+        }
+    }
     publish(&app);
     Ok(snapshot(&state))
 }
@@ -148,15 +181,21 @@ async fn repeat_job(
 async fn export_report(
     state: State<'_, DesktopState>,
     id: String,
+    csv: Option<bool>,
 ) -> CommandResult<Option<String>> {
     let report = state
         .core
         .lock()
         .map_err(|_| "History unavailable.")?
         .report(&id)?;
+    let (extension, label) = if csv == Some(true) {
+        ("csv", "Inventory CSV")
+    } else {
+        ("json", "JSON report")
+    };
     let Some(file) = rfd::AsyncFileDialog::new()
-        .set_file_name(format!("trains-{id}.json"))
-        .add_filter("JSON report", &["json"])
+        .set_file_name(format!("trains-{id}.{extension}"))
+        .add_filter(label, &[extension])
         .save_file()
         .await
     else {
@@ -165,11 +204,15 @@ async fn export_report(
     if !file
         .path()
         .extension()
-        .is_some_and(|v| v.eq_ignore_ascii_case("json"))
+        .is_some_and(|v| v.eq_ignore_ascii_case(extension))
     {
-        return Err("Choose a JSON filename.".into());
+        return Err(format!("Choose a .{extension} filename."));
     }
-    let bytes = serde_json::to_vec_pretty(&report).map_err(|_| "Could not format report.")?;
+    let bytes = if csv == Some(true) {
+        trains_com_downloader::reports::inventory_csv(&report)?
+    } else {
+        serde_json::to_vec_pretty(&report).map_err(|_| "Could not format report.")?
+    };
     use std::io::Write;
     let parent = file.path().parent().ok_or("Choose a destination folder.")?;
     let mut output =
@@ -221,9 +264,11 @@ async fn open_local(
                 ["inventory", "items"].iter().any(|key| {
                     s[*key].as_array().is_some_and(|items| {
                         items.iter().any(|item| {
+                            // The UI passes the path verbatim. Avoid a network filesystem
+                            // lookup for every other file in a multi-year report.
                             ["source", "destination", "path"]
                                 .iter()
-                                .any(|k| item[*k].as_str().is_some_and(same))
+                                .any(|k| item[*k].as_str() == Some(path.as_str()))
                         })
                     })
                 })
@@ -241,7 +286,10 @@ async fn open_local(
 }
 
 #[tauri::command]
-async fn readiness(folder: String) -> Value {
+async fn readiness(folder: String, read_only: Option<bool>) -> Value {
+    if read_only == Some(true) {
+        return json!({"available":Path::new(&folder).read_dir().is_ok()});
+    }
     let mut candidates = vec![PathBuf::from(
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     )];
@@ -271,7 +319,7 @@ async fn readiness(folder: String) -> Value {
         directory = parent;
     }
     let writable = directory.is_dir() && tempfile::NamedTempFile::new_in(directory).is_ok();
-    json!({"chrome":chrome,"writable":writable})
+    json!({"chrome":chrome,"writable":writable,"available":directory.is_dir()})
 }
 
 #[tauri::command]
@@ -488,7 +536,7 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Window", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("archive")
         .tooltip("Trains.com Archive")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -502,6 +550,59 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     builder.build(app)?;
     Ok(())
 }
+
+fn notify(app: &tauri::AppHandle, message: String) {
+    // The persistent status in Settings also covers desktops where native
+    // notifications are disabled or unavailable (including portable Windows).
+    if let Some(tray) = app.tray_by_id("archive") {
+        let _ = tray.set_tooltip(Some(format!("Trains.com Archive\n{message}")));
+    }
+    let _ = app.notification().builder().body(message).show();
+}
+
+async fn check_schedule(app: &tauri::AppHandle) {
+    let state = app.state::<DesktopState>();
+    if !state
+        .schedule
+        .lock()
+        .expect("schedule")
+        .as_ref()
+        .is_some_and(|s| s.due(now()))
+    {
+        return;
+    }
+    let settings = {
+        let core = state.core.lock().expect("application state");
+        if !core.can_start_job() {
+            return;
+        }
+        core.settings().clone()
+    };
+    let Ok((checked, ready)) = tauri::async_runtime::spawn_blocking(move || {
+        let ready = sync::preflight(&settings);
+        (settings, ready)
+    })
+    .await
+    else {
+        return;
+    };
+    if *state.quit_after_worker.lock().expect("quit state") {
+        return;
+    }
+    let message = {
+        let mut core = state.core.lock().expect("application state");
+        let mut schedule = state.schedule.lock().expect("schedule");
+        let Some(schedule) = schedule.as_mut() else {
+            return;
+        };
+        schedule.check(&mut core, &state.data_dir, now(), &checked, ready)
+    };
+    if let Some(message) = message {
+        notify(app, message);
+    }
+    publish(app);
+}
+
 fn main() {
     let launcher: Box<dyn WorkerLauncher> = Box::new(EmbeddedWorkerLauncher::default());
     #[cfg(feature = "ui-qa")]
@@ -512,14 +613,20 @@ fn main() {
     } else {
         launcher
     };
-    let core = TrainsApp::new(data_directory(), launcher);
+    let data_dir = data_directory();
+    let core = TrainsApp::new(data_dir.clone(), launcher);
+    let schedule = sync::Schedule::load(&data_dir, core.settings());
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .manage(DesktopState {
             core: Mutex::new(core),
+            data_dir,
+            schedule: Mutex::new(schedule),
+            launch_at_login: Mutex::new(startup::enabled()),
             quit_after_worker: Mutex::new(false),
             tray_available: Mutex::new(false),
             pending_size: Mutex::new(None),
@@ -546,10 +653,11 @@ fn main() {
             close_action
         ])
         .setup(|app| {
+            let tray = install_tray(app).is_ok();
             *app.state::<DesktopState>()
                 .tray_available
                 .lock()
-                .expect("tray state") = install_tray(app).is_ok();
+                .expect("tray state") = tray;
             if let Some(window) = app.get_webview_window("main") {
                 let settings = app
                     .state::<DesktopState>()
@@ -562,12 +670,42 @@ fn main() {
                     settings.window_width.max(640.0),
                     settings.window_height.max(480.0),
                 ));
+                if std::env::args().any(|arg| arg == "--start-minimized")
+                    && (!tray || window.hide().is_err())
+                {
+                    let _ = window.minimize();
+                }
             }
+            let handle = app.handle().clone();
+            let _ = app.notification().on_action(move |_| show_window(&handle));
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    check_schedule(&handle).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     let state = handle.state::<DesktopState>();
-                    let changed = state.core.lock().expect("application state").poll_worker();
+                    let (changed, message) =
+                        {
+                            let mut core = state.core.lock().expect("application state");
+                            let changed = core.poll_worker();
+                            let message =
+                                if changed && core.can_start_job() {
+                                    state.schedule.lock().expect("schedule").as_mut().and_then(
+                                        |s| s.finish(&state.data_dir, now(), core.job_state()),
+                                    )
+                                } else {
+                                    None
+                                };
+                            (changed, message)
+                        };
+                    if let Some(message) = message {
+                        notify(&handle, message);
+                    }
                     if changed {
                         publish(&handle);
                     }
@@ -618,12 +756,14 @@ fn main() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                if !window
-                    .state::<DesktopState>()
+                let state = window.state::<DesktopState>();
+                if !state
                     .core
                     .lock()
                     .expect("application state")
                     .can_start_job()
+                    || (*state.tray_available.lock().expect("tray state")
+                        && state.schedule.lock().expect("schedule").is_some())
                 {
                     api.prevent_close();
                     let _ = window.emit("close-requested", ());

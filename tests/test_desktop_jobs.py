@@ -18,8 +18,13 @@ def test_new_options_are_strict():
     def validate(**changes):
         main._validate_job_options(StartCommand("a", "organize", {**base, **changes}))
     validate(mode="preview", preview_copy=True, stamp_metadata=False, start_year=1995)
+    validate(mode="scan", catalog_prefix="MRR", cookies_path="cookies.json")
+    validate(mode="scan", gap_change={"prefix":"MRR","year":"2000","month":"May","reason":"intentional"})
     for invalid in [dict(mode="erase"), dict(force_recheck=1), dict(start_year=True),
-                    dict(start_year=2025, end_year=2020), dict(other=True)]:
+                    dict(start_year=2025, end_year=2020), dict(other=True),
+                    dict(mode="scan", catalog_prefix="Other"),
+                    dict(mode="scan", gap_change={"reason":"invalid"}),
+                    dict(mode="repair"), dict(mode="restore", metadata_selection=[True], metadata_preview="a")]:
         with pytest.raises(main.ProtocolError):
             validate(**invalid)
     main._validate_job_options(StartCommand("a", "account", dict(action="check", cookies_path="session.json")))

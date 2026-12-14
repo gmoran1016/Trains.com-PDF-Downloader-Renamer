@@ -893,13 +893,14 @@ def issue_already_on_disk(
     flat: bool,
     existing_index: dict[tuple[str, str], list[Path]] | None = None,
 ) -> bool:
-    """Return whether an issue's PDF is present in the destination tree."""
+    """A filename or stale progress entry alone cannot establish ownership."""
     return bool(_existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index))
 
 
 def _existing_issue_paths(
     issue_url: str, dest_dir: str, prefix: str, flat: bool,
     existing_index: dict[tuple[str, str], list[Path]] | None = None,
+    on_corrupt=None,
 ) -> list[Path]:
     identity = _issue_identity(issue_url, prefix)
     if identity is None:
@@ -915,20 +916,30 @@ def _existing_issue_paths(
         stem = _issue_slug_from_url(issue_url)
         target_dir = Path(dest_dir)
     exact = target_dir / (stem + ".pdf")
-    paths = [exact] if exact.is_file() else []
-    paths.extend(path for path in target_dir.glob(f"{stem}-[0-9]*.pdf") if path.is_file())
-    if existing_index is None and not paths:
+    if existing_index is None:
         existing_index = _index_existing_downloads(dest_dir, prefix)
-    return list(dict.fromkeys([*paths, *(existing_index or {}).get(identity, [])]))
+    paths = list(existing_index.get(identity, []))
+    # A transfer may have finished since the job built its index. Probe only
+    # the expected folder, including collision suffixes after a damaged copy.
+    if exact not in paths and exact.is_file():
+        paths.insert(0, exact)
+    def verified(candidates):
+        for path in candidates:
+            if _verify_pdf(str(path)):
+                yield path
+            elif on_corrupt and path.is_file():
+                on_corrupt(path)
+
+    valid = list(verified(paths))
+    if not valid:
+        valid = list(verified(p for p in target_dir.glob(f"{stem}-[0-9]*.pdf")
+                              if p not in paths and p.is_file()))
+    return valid
 
 
 def _repair_existing_issue(issue_url, dest_dir, prefix, flat, existing_index, log_fn):
-    paths = _existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index)
-    # Indexes passed by long-running workers may predate a newly completed download.
-    fresh = _index_existing_downloads(dest_dir, prefix)
-    identity = _issue_identity(issue_url, prefix)
-    if identity:
-        paths = list(dict.fromkeys([*paths, *fresh.get(identity, [])]))
+    paths = _existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index,
+                                  lambda path: log_fn(f"  Existing match is corrupt; preserved and will retry: {path}"))
     valid_paths = []
     if paths:
         parsed = parse_pdf_filename(_issue_slug_from_url(issue_url) + ".pdf", prefix)
@@ -938,15 +949,12 @@ def _repair_existing_issue(issue_url, dest_dir, prefix, flat, existing_index, lo
             is_special_url = "/special-issues/" in urlsplit(issue_url).path.casefold()
             if is_special_path != is_special_url:
                 continue
-            if not _verify_pdf(str(path)):
-                log_fn(f"  Existing match is corrupt; preserved and will retry: {path}")
-                continue
             valid_paths.append(path)
             if _stamp_issue_metadata(
                 str(path), prefix, issue_url, month, year, log_fn, fill_missing=True,
             ):
                 log_fn(f"  Metadata updated: {path}")
-    return bool(valid_paths)
+    return valid_paths[0] if valid_paths else None
 
 
 # ------------------------------------------------------------------------------
@@ -956,7 +964,7 @@ _abbr_list = [a for a in _month_abbr if a]
 MONTH_FROM_ABBR = {a.upper(): month_name[i + 1] for i, a in enumerate(_abbr_list)}
 MONTHNUM_FROM_ABBR = {a.upper(): f"{i + 1:02d}" for i, a in enumerate(_abbr_list)}
 MONTH_NUM_FROM_NAME = {month_name[i]: i for i in range(1, 13)}
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 BROWSER_COMMAND_TIMEOUT = 45
 BROWSER_COMMAND_ATTEMPTS = 2
 ALL_MONTHS = list(month_name)[1:]
@@ -1435,6 +1443,10 @@ class OrganizeSummary:
     items: list[dict] = field(default_factory=list)
     inventory: list[dict] = field(default_factory=list)
     coverage: list[dict] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+    changes: list[dict] = field(default_factory=list)
+    health_history: list[dict] = field(default_factory=list)
+    catalog_dates: dict[str, str] = field(default_factory=dict)
 
 
 def _missing_download_selection(summary: OrganizeSummary) -> tuple[str | None, dict[str, list[str]]]:
@@ -1513,15 +1525,27 @@ def organize_pdfs(
     log_fn=None, progress_fn=None, cancel_event: threading.Event | None = None,
     status_fn=None, *, mode="move", stamp_metadata=True, force_recheck=False,
     start_year=None, end_year=None, preview_copy=False, pause_event=None,
+    catalog_prefix=None, cookies_path=None, gap_change=None,
+    metadata_preview=None, metadata_selection=None,
 ):
     """Compatibility entry point for organizer callers."""
+    if mode in ("audit", "repair", "restore"):
+        import archive_metadata
+        if Path(source_dir).resolve() != Path(dest_dir).resolve():
+            raise ValueError("Metadata jobs must target one library")
+        return archive_metadata.run(
+            sys.modules[__name__], Path(dest_dir), mode,
+            dict(metadata_preview=metadata_preview, metadata_selection=metadata_selection),
+            log_fn, progress_fn, cancel_event, status_fn, pause_event,
+        )
     from archive_library import organize_pdfs as _organize
     return _organize(
         sys.modules[__name__], source_dir, dest_dir, hint_prefix, log_fn,
         progress_fn, cancel_event, status_fn, mode=mode,
         stamp_metadata=stamp_metadata, force_recheck=force_recheck,
         start_year=start_year, end_year=end_year, preview_copy=preview_copy,
-        pause_event=pause_event,
+        pause_event=pause_event, catalog_prefix=catalog_prefix,
+        cookies_path=cookies_path, gap_change=gap_change,
     )
 
 
@@ -2731,6 +2755,7 @@ class DownloadWorker(QThread):
 
             if not self.catalog_only and not logged_in:
                 if self.headless:
+                    self.result["auth_required"] = True
                     self.outcome = OUTCOME_FAILED
                     self.signals.error.emit(
                         "Not logged in and headless mode is ON.\n"
@@ -2838,33 +2863,51 @@ class DownloadWorker(QThread):
                 recent = {url for items in by_mag.values() for _, url in sorted(items, reverse=True)[:12]}
                 scoped_tasks = [task for task in scoped_tasks if task[0] in recent]
             all_tasks = scoped_tasks
+            existing_issue_indexes = {}
+            for _, task_dest_dir, task_prefix, _, _ in all_tasks:
+                index_key = _download_index_key(task_dest_dir, task_prefix)
+                if index_key not in existing_issue_indexes:
+                    existing_issue_indexes[index_key] = _index_existing_downloads(
+                        task_dest_dir, task_prefix
+                    )
 
-            if self.new_only and self.selected_urls is None:
+            new_only = self.new_only and self.selected_urls is None
+            if new_only or self.catalog_only:
+                from archive_history import download_exclusions
+                choices = download_exclusions(sys.modules[__name__], self.base_dir, existing_issue_indexes) if new_only else {}
+                unavailable = set(progress.get("unavailable_scoped", []))
                 keep = []
                 for url, dest_dir, prefix, flat, mag_name in all_tasks:
-                    idx = _index_existing_downloads(dest_dir, prefix)
+                    if not self._checkpoint():
+                        self.outcome = OUTCOME_CANCELLED
+                        return
+                    idx = existing_issue_indexes[_download_index_key(dest_dir, prefix)]
                     scoped = progress_key(url, dest_dir, flat)
-                    unavailable_before = scoped in set(progress.get("unavailable_scoped", []))
-                    on_disk = issue_already_on_disk(url, dest_dir, prefix, flat, idx)
-                    if on_disk:
-                        paths = _existing_issue_paths(url, dest_dir, prefix, flat, idx)
-                        valid_paths = [str(path) for path in paths if _verify_pdf(str(path))]
+                    parsed = parse_pdf_filename(_issue_slug_from_url(url) + ".pdf", prefix) if choices and not flat else None
+                    reason = choices.get((prefix, parsed[1], parsed[2])) if parsed else None
+                    damaged = []
+                    paths = _existing_issue_paths(url, dest_dir, prefix, flat, idx, damaged.append)
+                    if paths:
                         _append_job_item(self.result, url, "existing",
-                                         path=valid_paths[0] if valid_paths else None,
+                                         path=str(paths[0]),
                                          publication=mag_name, special=flat)
-                    elif unavailable_before:
+                    elif reason in ("intentional", "unavailable"):
+                        _append_job_item(self.result, url, "unavailable",
+                                         detail="Excluded in Library" if reason == "intentional" else "Marked unavailable in Library",
+                                         publication=mag_name, special=flat)
+                    elif new_only and not damaged and scoped in unavailable and reason != "retry":
                         _append_job_item(self.result, url, "unavailable",
                                          detail="Previously reported unavailable",
+                                         publication=mag_name, special=flat)
+                    elif self.catalog_only:
+                        _append_job_item(self.result, url, "available",
+                                         detail="Damaged copy will be preserved." if damaged else "",
                                          publication=mag_name, special=flat)
                     else:
                         keep.append((url, dest_dir, prefix, flat, mag_name))
                 all_tasks = keep
 
             if self.catalog_only:
-                for url, dest_dir, prefix, flat, mag_name in all_tasks:
-                    exists = issue_already_on_disk(url, dest_dir, prefix, flat)
-                    _append_job_item(self.result, url, "existing" if exists else "available",
-                                     publication=mag_name, special=flat)
                 self.result["incomplete"] = bool(self._had_failures or self.result["next_pages"])
                 self.outcome = OUTCOME_FAILED if self._had_failures else (OUTCOME_SUCCESS if self.result["items"] else OUTCOME_NO_RESULTS)
                 return
@@ -2885,14 +2928,6 @@ class DownloadWorker(QThread):
                 if self.outcome == OUTCOME_NO_RESULTS:
                     self._log("No issues found to download.")
                 return
-
-            existing_issue_indexes = {}
-            for _, task_dest_dir, task_prefix, _, _ in all_tasks:
-                index_key = _download_index_key(task_dest_dir, task_prefix)
-                if index_key not in existing_issue_indexes:
-                    existing_issue_indexes[index_key] = _index_existing_downloads(
-                        task_dest_dir, task_prefix
-                    )
 
             mag_done: dict[str, int] = {}
             mag_total: dict[str, int] = {}
@@ -2955,13 +2990,11 @@ class DownloadWorker(QThread):
                         existing_index = existing_issue_indexes[
                             _download_index_key(dest_dir, prefix)
                         ]
-                        if _repair_existing_issue(
+                        if existing_path := _repair_existing_issue(
                             issue_url, dest_dir, prefix, flat, existing_index, self._log,
                         ):
                             self._log(f"[exists] {issue_url}")
-                            paths = _existing_issue_paths(issue_url, dest_dir, prefix, flat, existing_index)
-                            valid_paths = [str(path) for path in paths if _verify_pdf(str(path))]
-                            _append_job_item(self.result, issue_url, "existing", path=valid_paths[0] if valid_paths else None,
+                            _append_job_item(self.result, issue_url, "existing", path=str(existing_path),
                                              publication=mag_name, special=flat)
                             completed_set.add(issue_url)
                             _record_progress_completion(progress, issue_url, scoped_key_value)
@@ -3192,17 +3225,18 @@ class AccountWorker(QThread):
 
 
 class TrackPlanWorker(QThread):
-    """Downloads individual PDFs from the authenticated track plan database."""
+    """Inspect local plans offline or download from the authenticated database."""
 
     def __init__(self, destination_dir: str, cookies_path: str | None, *,
                  catalog_only: bool = False, selected_urls: list[str] | None = None,
-                 full_scan: bool = False):
+                 full_scan: bool = False, library_scan: bool = False):
         super().__init__()
         self.destination_dir = os.path.abspath(destination_dir)
         self.cookies_path = cookies_path or DEFAULT_COOKIES_FILE
         self.catalog_only = bool(catalog_only)
         self.selected_urls = None if selected_urls is None else set(selected_urls)
         self.full_scan = bool(full_scan)
+        self.library_scan = bool(library_scan)
         self.signals = WorkerSignals()
         self._stop_event = threading.Event()
         self._pause_condition = threading.Condition()
@@ -3295,6 +3329,21 @@ class TrackPlanWorker(QThread):
         self.outcome = OUTCOME_RUNNING
         self._had_failures = False
         try:
+            if self.library_scan:
+                from plan_library import scan_plan_library
+
+                self.result = scan_plan_library(
+                    Path(self.destination_dir), checkpoint=self._checkpoint,
+                    progress=self.signals.progress.emit, status=self.signals.status_msg.emit,
+                    log=self._log,
+                )
+                if self._stop:
+                    self.outcome = OUTCOME_CANCELLED
+                elif self.result["incomplete"]:
+                    self.outcome = OUTCOME_FAILED
+                else:
+                    self.outcome = OUTCOME_SUCCESS if self.result["items"] else OUTCOME_NO_RESULTS
+                return
             if self.selected_urls == set():
                 self.outcome = OUTCOME_NO_RESULTS
                 return
@@ -3624,7 +3673,9 @@ class OrganizeWorker(QThread):
     """Runs organize_pdfs in a background thread."""
     def __init__(self, source_dir: str, dest_dir: str, hint_prefix: str | None, *,
                  mode="move", stamp_metadata=True, force_recheck=False,
-                 start_year=None, end_year=None, preview_copy=False):
+                 start_year=None, end_year=None, preview_copy=False,
+                 catalog_prefix=None, cookies_path=None, gap_change=None,
+                 metadata_preview=None, metadata_selection=None):
         super().__init__()
         self.source_dir  = source_dir
         self.dest_dir    = dest_dir
@@ -3640,6 +3691,9 @@ class OrganizeWorker(QThread):
         self.start_year = start_year
         self.end_year = end_year
         self.preview_copy = preview_copy
+        self.library_options = dict(catalog_prefix=catalog_prefix, cookies_path=cookies_path,
+                                    gap_change=gap_change, metadata_preview=metadata_preview,
+                                    metadata_selection=metadata_selection)
         self.outcome = OUTCOME_IDLE
 
     def stop(self):
@@ -3670,6 +3724,7 @@ class OrganizeWorker(QThread):
                 end_year=self.end_year,
                 preview_copy=self.preview_copy,
                 pause_event=self._pause_event,
+                **self.library_options,
             )
         except Exception as e:
             self.outcome = OUTCOME_FAILED
@@ -3690,12 +3745,12 @@ class OrganizeWorker(QThread):
                     self.result.already_correct,
                     self.result.unrecognized,
                     self.result.corrupt,
-                    self.result.scanned,
+                    self.result.scanned, self.result.coverage,
                 )):
                     self.outcome = OUTCOME_NO_RESULTS
                 else:
                     self.outcome = OUTCOME_SUCCESS
-            if self.result is not None:
+            if self.result is not None and self.mode not in ("audit", "repair", "restore"):
                 result = self.result
                 state = {
                     OUTCOME_SUCCESS: "Organization complete",
@@ -3829,6 +3884,7 @@ class MissingIssuesWorker(QThread):
 
             if not logged_in:
                 if self.headless:
+                    self.result["auth_required"] = True
                     self.outcome = OUTCOME_FAILED
                     self.signals.error.emit(
                         "Not logged in and headless mode is ON.\n"
@@ -3909,12 +3965,16 @@ class MissingIssuesWorker(QThread):
             for url in links:
                 if self.selected_urls is not None and _selection_url(url) not in self.selected_urls:
                     continue
-                slug = url.rstrip("/").split("/")[-1]
+                slug = _issue_slug_from_url(url)
                 parsed = parse_pdf_filename(slug + ".pdf", hint_prefix=self.prefix)
                 if parsed:
                     _, year, month = parsed
-                    if month and (year, month) in targets:
-                        matched.append((url, year, month))
+                    if month:
+                        from archive_coverage import edition_months
+                        dates = edition_months(sys.modules[__name__], slug, month)
+                        requested = next((m for m in dates if (year, m) in targets), None)
+                        if requested:
+                            matched.append((url, year, requested))
             if self.include_specials:
                 for url in special_links:
                     if self.selected_urls is not None and _selection_url(url) not in self.selected_urls:
@@ -3977,18 +4037,13 @@ class MissingIssuesWorker(QThread):
                     break
 
                 scoped_key_value = progress_key(url, self.dest_dir, False)
-                if _repair_existing_issue(
+                if existing_path := _repair_existing_issue(
                     url, self.dest_dir, self.prefix, False,
                     existing_issue_indexes[_download_index_key(self.dest_dir, self.prefix)],
                     self._log,
                 ):
-                    paths = _existing_issue_paths(
-                        url, self.dest_dir, self.prefix, False,
-                        existing_issue_indexes[_download_index_key(self.dest_dir, self.prefix)],
-                    )
-                    valid_paths = [str(path) for path in paths if _verify_pdf(str(path))]
                     _append_job_item(self.result, url, "existing", title=f"{month} {year}",
-                                     path=valid_paths[0] if valid_paths else None,
+                                     path=str(existing_path),
                                      publication=self.prefix)
                     self._log(f"[exists] {month} {year}")
                     completed_set.add(url)

@@ -171,14 +171,22 @@ export default function App() {
       ? "dark"
       : "light";
   }, [settings?.dark_mode]);
-  const patch = (changes: Partial<Settings>) => {
-    setSettings((current) => (current ? { ...current, ...changes } : current));
+  const patch = (changes: Partial<Settings>, launchAtLogin?: boolean) => {
+    const apply = () =>
+      setSettings((current) =>
+        current ? { ...current, ...changes } : current,
+      );
+    // The modal commits only after the native settings and login entry succeed.
+    const fromDialog = changes.sync_frequency !== undefined;
+    if (!fromDialog) apply();
     const update = queue.current
       .catch(() => {})
       .then(async () => {
         const next = await desktopInvoke<Snapshot>("update_settings", {
           changes,
+          ...(launchAtLogin !== undefined ? { launchAtLogin } : {}),
         });
+        if (fromDialog) apply();
         setState(next);
         setError("");
       });
@@ -377,6 +385,8 @@ export default function App() {
         busy={state.busy || working}
       />
       <SettingsDialog
+        schedule={state.schedule}
+        launchAtLogin={state.launch_at_login}
         verified={state.verified}
         dataDir={state.data_dir}
         onAccount={(action) => {
@@ -442,8 +452,16 @@ export default function App() {
       <Modal
         open={closeOpen}
         onOpenChange={setCloseOpen}
-        title="A job is still running"
-        description="Choose how to handle the current job before closing."
+        title={
+          state.busy
+            ? "A job is still running"
+            : "Keep automatic downloads running?"
+        }
+        description={
+          state.busy
+            ? "Choose how to handle the current job before closing."
+            : "Minimize to the tray to keep checking for new issues."
+        }
         footer={
           <>
             <Button onClick={() => void close("cancel")}>Cancel</Button>
@@ -454,14 +472,15 @@ export default function App() {
               Minimize to Tray
             </Button>
             <Button variant="danger" onClick={() => void close("stop-quit")}>
-              Stop & Quit
+              {state.busy ? "Stop & Quit" : "Quit"}
             </Button>
           </>
         }
       >
         <p>
-          Stop & Quit waits for the worker to finish safely. Completed files are
-          kept.
+          {state.busy
+            ? "Stop & Quit waits for the worker to finish safely. Completed files are kept."
+            : "If you quit, the next overdue check runs when you reopen the app."}
         </p>
         {!state.tray_available && (
           <p className="field-note">

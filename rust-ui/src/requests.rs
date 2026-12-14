@@ -148,7 +148,7 @@ pub fn configured_request(
             "new_only",
             "max_pages",
         ],
-        JobKind::TrackPlans => &["catalog_only", "selected_urls", "full_scan"],
+        JobKind::TrackPlans => &["catalog_only", "selected_urls", "full_scan", "library_scan"],
         JobKind::Account => &["action"],
         JobKind::Organize => &[
             "mode",
@@ -157,6 +157,10 @@ pub fn configured_request(
             "start_year",
             "end_year",
             "preview_copy",
+            "catalog_prefix",
+            "gap_change",
+            "metadata_preview",
+            "metadata_selection",
         ],
         JobKind::DownloadMissing => &[
             "prefix",
@@ -170,11 +174,62 @@ pub fn configured_request(
         return Err("Unsupported job option.".into());
     }
     let mut settings = s.clone();
+    if kind == JobKind::Organize {
+        let mode = map.get("mode").and_then(Value::as_str);
+        if !library
+            && (matches!(mode, Some("audit" | "repair" | "restore"))
+                || map.contains_key("catalog_prefix")
+                || map.contains_key("gap_change"))
+        {
+            return Err("Choose the library folder first.".into());
+        }
+        if matches!(mode, Some("repair" | "restore")) {
+            let (summary, outcome) = organizer.ok_or("Check metadata first.")?;
+            if outcome != JobOutcome::Success
+                || summary["scan_complete"] != true
+                || !matches!(
+                    summary["mode"].as_str(),
+                    Some("audit" | "repair" | "restore")
+                )
+                || map.get("metadata_preview") != Some(&summary["scanned_at"])
+                || (mode == Some("repair") && summary["mode"] != "audit")
+            {
+                return Err("Check metadata again before applying changes.".into());
+            }
+        }
+        if let Some(change) = map.get("gap_change") {
+            let (summary, outcome) = organizer.ok_or("Scan the library first.")?;
+            if outcome != JobOutcome::Success
+                || summary["scan_complete"] != true
+                || !summary["coverage"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["prefix"] == change["prefix"]
+                            && row["year"] == change["year"]
+                            && ["missing", "unavailable", "intentional"].iter().any(|key| {
+                                row[*key]
+                                    .as_array()
+                                    .is_some_and(|months| months.contains(&change["month"]))
+                            })
+                    })
+                })
+            {
+                return Err("Choose a gap from the current scan.".into());
+            }
+        }
+        if map.contains_key("catalog_prefix") {
+            map.insert("cookies_path".into(), json!(s.cookies_path));
+        }
+    }
     if library {
         settings.org_src = s.library_dir.clone();
         settings.org_dst = s.library_dir.clone();
         settings.org_prefix = "Auto-detect".into();
-        if kind == JobKind::Organize && map.get("mode").and_then(Value::as_str) != Some("scan") {
+        if kind == JobKind::Organize
+            && !matches!(
+                map.get("mode").and_then(Value::as_str),
+                Some("scan" | "audit" | "repair" | "restore")
+            )
+        {
             return Err("Library scans must be read-only.".into());
         }
     }

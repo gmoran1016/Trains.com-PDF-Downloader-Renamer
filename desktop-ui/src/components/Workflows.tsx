@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { desktopInvoke, errorMessage } from "../desktop";
 import { Coverage, ReportActions, RunDetails, useReport } from "./Reports";
+import { MetadataPanel } from "./MetadataPanel";
+import { PlanLibrary } from "./PlanLibrary";
+import { Health } from "./LibraryHealth";
 import { Button, CheckField, PathField, Section } from "./controls";
 import type {
   Options,
@@ -91,6 +94,7 @@ export function Workflows({
     />
   );
   const library = area === "library";
+  const [catalog, publication] = useState("MRR");
   const folder = library
     ? s.library_dir
     : area === "magazines"
@@ -101,26 +105,31 @@ export function Workflows({
   const [ready, setReady] = useState<{
     chrome: boolean;
     writable: boolean;
+    available?: boolean;
   } | null>(null);
   useEffect(() => {
     let live = true;
     setReady(null);
-    if (library || area === "organize") return;
-    const timer = setTimeout(
-      () =>
-        void desktopInvoke<{ chrome: boolean; writable: boolean }>(
-          "readiness",
-          { folder },
-        )
-          .then((v) => {
-            if (live) setReady(v);
-          })
-          .catch(() => {}),
-      350,
-    );
+    if (!folder.trim()) return;
+    const checkFolder = () =>
+      void desktopInvoke<{ chrome: boolean; writable: boolean }>("readiness", {
+        folder,
+        readOnly: library,
+      })
+        .then((v) => {
+          if (live) setReady(v);
+        })
+        .catch(() => {});
+    const timer = setTimeout(checkFolder, 350);
+    const monitor = library
+      ? window.setInterval(checkFolder, 60000)
+      : undefined;
+    window.addEventListener("focus", checkFolder);
     return () => {
       live = false;
       clearTimeout(timer);
+      clearInterval(monitor);
+      window.removeEventListener("focus", checkFolder);
     };
   }, [folder, library, area]);
   const latest = state.history?.find(
@@ -139,7 +148,7 @@ export function Workflows({
   );
   const summary =
     scan?.summary?.refreshed || scan?.summary || state.organizer_summary;
-  const result = run ? (
+  const result = run?.options?.library_scan ? null : run ? (
     <details
       className="last-run"
       key={run.header.id}
@@ -185,6 +194,12 @@ export function Workflows({
   );
   const location = (
     <div className="report-tools">
+      {ready?.available === false && (
+        <p role="alert" className="inline-warning">
+          Folder unavailable. Check the path and reconnect the drive or network
+          share before continuing.
+        </p>
+      )}
       <Button
         variant="quiet"
         disabled={!folder}
@@ -211,9 +226,11 @@ export function Workflows({
           ·{" "}
           {state.verified
             ? "Session verified"
-            : state.cookie_file_exists
-              ? "Session saved"
-              : "Sign in through Settings or visible Chrome"}
+            : state.verified === false
+              ? "Sign in again through Settings"
+              : state.cookie_file_exists
+                ? "Session saved"
+                : "Sign in through Settings or visible Chrome"}
         </span>
       )}
     </div>
@@ -317,6 +334,12 @@ export function Workflows({
             skipped.
           </p>
         </Section>
+        <PlanLibrary
+          report={run}
+          start={start}
+          folder={folder}
+          busy={state.busy}
+        />
         <Section title="Source">
           <p className="source-name">Model Railroader Track Plan Database</p>
           <p className="muted">
@@ -332,15 +355,22 @@ export function Workflows({
       s.org_dst === state.settings.org_dst &&
       s.org_prefix === state.settings.org_prefix;
   const findings =
-    summary && sameScope ? (
+    summary &&
+    sameScope &&
+    !["audit", "repair", "restore"].includes(summary.mode || "") ? (
       <div className="findings" key={state.organizer_id || "scan"}>
         <OrganizerResults
           summary={summary}
           verified={["success", "no-results"].includes(state.organizer_outcome)}
         />
         {state.organizer_id && (
-          <ReportActions id={state.organizer_id} folder={summary.dest_dir} />
+          <ReportActions
+            id={state.organizer_id}
+            folder={summary.dest_dir}
+            inventory={!!summary.inventory}
+          />
         )}
+        {library && <Health summary={summary} />}
         {summary.mode === "preview" && scan && (
           <p
             className={
@@ -359,6 +389,7 @@ export function Workflows({
           </p>
         )}
         <Coverage
+          library={library}
           summary={summary}
           id={state.organizer_id || undefined}
           canRepair={state.can_download_missing}
@@ -385,7 +416,55 @@ export function Workflows({
             <summary>Coverage range and verification</summary>
             {scanOptions}
           </details>
+          <details className="report-details">
+            <summary>Compare with the online catalog</summary>
+            <p className="field-note">
+              Use Chrome and your saved session to refresh one publication.
+              Future scans of this folder include the catalog years. Set a year
+              range above to limit coverage. Comparing does not download PDFs.
+            </p>
+            <div className="report-tools">
+              <select
+                aria-label="Catalog publication"
+                value={catalog}
+                disabled={state.busy}
+                onChange={(e) => publication(e.target.value)}
+              >
+                {publications.map(([name, prefix]) => (
+                  <option key={prefix} value={prefix}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                disabled={
+                  state.busy ||
+                  !folder.trim() ||
+                  !!(o.from && o.to && +o.from > +o.to)
+                }
+                onClick={() =>
+                  start("organize", {
+                    mode: "scan",
+                    library: true,
+                    catalog_prefix: catalog,
+                    start_year: o.from ? Number(o.from) : null,
+                    end_year: o.to ? Number(o.to) : null,
+                    force_recheck: o.full,
+                  })
+                }
+              >
+                Compare catalog
+              </Button>
+            </div>
+          </details>
         </Section>
+        <MetadataPanel
+          summary={sameScope ? summary : null}
+          start={start}
+          busy={state.busy}
+          folder={folder}
+          id={state.organizer_id}
+        />
         {scanError && <p role="alert">{scanError}</p>}
         {findings || (
           <p className="empty-summary">

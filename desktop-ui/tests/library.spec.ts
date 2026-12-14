@@ -68,7 +68,9 @@ test("mixed library expands by year and sends only the chosen gap", async ({
   await expect(year.getByText("Title · January issue")).toBeVisible();
   await page.getByRole("button", { name: "Open PDF" }).first().click();
   await page.getByText(/2024 · 2 of 2 selected/).click();
-  await page.getByLabel("February 2024").uncheck();
+  await page
+    .getByRole("checkbox", { name: "February 2024", exact: true })
+    .uncheck();
   await page.screenshot({ path: "test-results/library-results.png" });
   await page.getByRole("button", { name: "Download Missing" }).click();
   await expect

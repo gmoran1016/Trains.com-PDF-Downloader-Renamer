@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime
+import archive_history
+import archive_coverage
 from inspect import signature as get_signature
 import json
 import os
@@ -76,11 +78,17 @@ def library_schedule(app, prefix: str, years: dict[str, set[str]], year: int):
     return "unknown", []
 
 
-def organize_pdfs(
+def organize_pdfs(app, *args, **kwargs):
+    with archive_history.database(app) as db:
+        return _organize(db, app, *args, **kwargs)
+
+
+def _organize(db,
     app, source_dir: str, dest_dir: str, hint_prefix: str | None = None,
     log_fn=None, progress_fn=None, cancel_event: threading.Event | None = None,
     status_fn=None, *, mode="move", stamp_metadata=True, force_recheck=False,
     start_year=None, end_year=None, preview_copy=False, pause_event=None,
+    catalog_prefix=None, cookies_path=None, gap_change=None,
 ):
     """Scan or organize a PDF inbox against the full destination library."""
     # Resolve shared parsing, metadata, and validation functions at call time so
@@ -90,18 +98,11 @@ def organize_pdfs(
     logger = app.logger
     _verify_pdf = app._verify_pdf
     _identity_for_library_file = lambda path, hint=None: identity_for_library_file(app, path, hint)
-    _library_schedule = lambda prefix, years, year: library_schedule(app, prefix, years, year)
     _stamp_pdf_metadata = app._stamp_pdf_metadata
     _issue_metadata = app._issue_metadata
     _title_from_filename = app._title_from_filename
     _pdf_metadata = lambda path: pdf_metadata(app, path)
     _pdf_sha256 = pdf_sha256
-    PREFIX_TO_TITLE = app.PREFIX_TO_TITLE
-    PREFIX_ISSUE_MONTHS = app.PREFIX_ISSUE_MONTHS
-    SEASONAL_PREFIXES = app.SEASONAL_PREFIXES
-    ALL_MONTHS = app.ALL_MONTHS
-    MONTH_NUM_FROM_NAME = app.MONTH_NUM_FROM_NAME
-    _detect_issue_frequency = app._detect_issue_frequency
     try:
         signature = get_signature(_stamp_pdf_metadata)
         stamp_accepts_extended = (
@@ -129,6 +130,9 @@ def organize_pdfs(
     except Exception:
         index_data = {}
     cached_index = index_data.get("files", {}) if isinstance(index_data, dict) else {}
+
+    if not isinstance(cached_index, dict):
+        cached_index = {}
 
     def log(message):
         logger.info(message)
@@ -165,7 +169,6 @@ def organize_pdfs(
     log(f"[stage] Organizing {summary.scanned} PDFs.")
     hash_owner: dict[str, str] = {}
     cached_seen: set[str] = set()
-    identity_months: dict[str, dict[str, set[str]]] = {}
     index_updates = {}
 
     def inspect(path: Path):
@@ -176,9 +179,11 @@ def organize_pdfs(
             if current and (current["size"], current["mtime_ns"]) == (stat.st_size, stat.st_mtime_ns):
                 return current["valid"], current["sha256"], current["metadata"]
             cached = cached_index.get(key, {})
+            if not isinstance(cached, dict):
+                cached = {}
             same = (not force_recheck and cached.get("size") == stat.st_size
                     and cached.get("mtime_ns") == stat.st_mtime_ns)
-            if same:
+            if same and cached.get("valid") and cached.get("sha256"):
                 if key not in cached_seen:
                     summary.cached += 1
                     cached_seen.add(key)
@@ -223,7 +228,7 @@ def organize_pdfs(
             summary.duplicates += 1
         elif sha:
             hash_owner[sha] = str(path)
-        if ambiguous and not is_special:
+        if valid and ambiguous and not is_special:
             row.update(status="ambiguous", detail="Publication or issue date could not be identified safely.")
             summary.ambiguous += 1
             if not year or not month:
@@ -231,10 +236,6 @@ def organize_pdfs(
                 log(f"[unrecognized] {path.name}\nFile: {path}\nOutcome: Left in place.")
         elif not valid:
             log(f"[corrupt] {path.name}\nFile: {path}\nOutcome: Left in place; the PDF could not be read.")
-        if prefix and year and not is_special and not ambiguous:
-            identity_months.setdefault(prefix, {}).setdefault(year, set())
-            if month and valid:
-                identity_months[prefix][year].add(month)
         if is_special and valid:
             row.update(status="special", detail="Special edition kept separate from regular coverage.")
             if mode == "preview" and stamp_metadata and prefix:
@@ -306,11 +307,19 @@ def organize_pdfs(
                         row["detail"] = " ".join(warnings)
                 log(f"[unchanged] {path.name}\nFile: {path}")
                 continue
+            copying = mode == "copy" or (mode == "preview" and preview_copy)
+            if copying:
+                previous = archive_history.previous_copy(db, target, row["sha256"], _pdf_sha256)
+                if previous:
+                    row.update(status="already_present", destination=str(previous), duplicate_of=str(previous))
+                    summary.already_correct += 1
+                    log(f"[already present] {path.name}\nExisting issue: {previous}")
+                    continue
             exists = target.exists() or target in reserved
             if exists:
                 target_valid = target.is_file() and _verify_pdf(str(target))
                 same = target_valid and _pdf_sha256(target) == row["sha256"]
-                if same and (mode == "copy" or (mode == "preview" and preview_copy)):
+                if same and copying:
                     row.update(status="already_present", destination=str(target), duplicate_of=str(target))
                     summary.already_correct += 1
                     log(f"[already present] {path.name}\nFile: {path}\nExisting issue: {target}")
@@ -352,6 +361,11 @@ def organize_pdfs(
                     row["metadata"] = _pdf_metadata(Path(actual))
                     if warnings:
                         row["detail"] = " ".join(warnings)
+                if copying:
+                    # Stamping changes the file hash. Keep the exact before/after pair.
+                    _, output_hash, _ = inspect(Path(actual))
+                    if output_hash:
+                        archive_history.remember_copy(db, target, row["sha256"], actual, output_hash)
                 log(f"[{label}] {Path(actual).name}\nSource: {path}\nDestination: {actual}"
                     + (f"\nExisting issue: {target}\nOutcome: Both files preserved." if exists else "")
                     + (f"\nMetadata warning: {row['detail']}" if row["detail"] else ""))
@@ -363,74 +377,60 @@ def organize_pdfs(
                 except OSError as error:
                     log(f"[warning] Could not write organizer journal: {error}")
 
-    # Refresh inventory from the resulting destination, so pre-existing files count.
-    inventory_paths = sorted(walk(destination))
-    hash_owner = {}
-    inventory = []
-    identity_months = {}
-    for path in inventory_paths:
-        while pause_event is not None and not pause_event.wait(0.1):
+    # A read-only scan already has the complete inventory. Imports must also
+    # account for pre-existing destination files and newly stamped copies.
+    if mode == "scan":
+        summary.inventory = summary.items
+        for row in summary.inventory:
+            row["special"] = row["status"] == "special"
+            if row["status"] == "duplicate":
+                row["status"] = "present"
+    else:
+        hash_owner = {}
+        for path in sorted(walk(destination)):
+            while pause_event is not None and not pause_event.wait(0.1):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
             if cancel_event is not None and cancel_event.is_set():
+                summary.scan_complete = False
                 break
-        if cancel_event is not None and cancel_event.is_set():
-            summary.scan_complete = False
-            break
-        valid, sha, metadata = inspect(path)
-        prefix, year, month, _, ambiguous = _identity_for_library_file(path, hint_prefix)
-        key = sha
-        duplicate_of = hash_owner.get(key) if key else None
-        if key and not duplicate_of:
-            hash_owner[key] = str(path)
-        row = {"source": str(path), "destination": str(path), "prefix": prefix,
-               "year": year, "month": month,
-               "status": "corrupt" if not valid else ("ambiguous" if ambiguous else "present"),
-               "metadata": metadata, "detail": "" if valid else "PDF is unreadable.",
-               "duplicate_of": duplicate_of if duplicate_of != str(path) else None,
-               "sha256": sha, "conflict": False}
-        inventory.append(row)
-        is_special = any(parent.name.casefold() == "special issues" for parent in path.parents)
-        if prefix and year and not is_special and not ambiguous:
-            identity_months.setdefault(prefix, {}).setdefault(year, set())
-            if month and valid:
-                identity_months[prefix][year].add(month)
-    summary.inventory = inventory
-    summary.duplicates = max(summary.duplicates, sum(bool(r["duplicate_of"]) for r in inventory))
-    # Coverage includes observed years, optional explicit range, and absent middle years.
-    prefixes = {p for p in identity_months if p}
-    if hint_prefix:
-        prefixes.add(hint_prefix.upper())
-    for prefix in sorted(prefixes):
-        years_found = identity_months.get(prefix, {})
-        parsed_years = [int(y) for y in years_found if y.isdigit()]
-        first = int(start_year) if start_year is not None else (min(parsed_years) if parsed_years else None)
-        last = int(end_year) if end_year is not None else (max(parsed_years) if parsed_years else None)
-        if first is None or last is None or last < first:
-            continue
-        for yr in range(first, last + 1):
-            year = str(yr)
-            schedule, expected = _library_schedule(prefix, years_found, yr)
-            today = datetime.date.today()
-            if yr == today.year:
-                expected = [m for m in expected if int(MONTH_NUM_FROM_NAME[m]) <= today.month]
-            present = sorted(years_found.get(year, set()), key=lambda m: MONTH_NUM_FROM_NAME.get(m, 99))
-            missing = [] if schedule == "unknown" else [m for m in expected if m not in present]
-            summary.coverage.append({"prefix": prefix, "year": year, "schedule": schedule,
-                                     "present": present, "missing": missing})
-            summary.missing_by_prefix_year.setdefault(prefix, {})[year] = missing
-            label = f"{prefix} {year}: " + ("schedule unknown/seasonal; completeness not inferred" if schedule == "unknown" else ("complete" if not missing else f"missing {missing}"))
-            if not summary.scan_complete:
-                label += " (partial scan; coverage reflects processed files)"
-            summary.report.append(label)
-            log(f"[coverage] {label}")
-    if not summary.scan_complete and not summary.coverage:
-        log("[coverage] Partial scan. No reliable coverage is available.")
-    # Save an indexed verification cache. The library itself remains read-only in scan/preview.
-    try:
-        atomic_json(index_path, {"version": 1, "files": index_updates})
-    except OSError as error:
-        log(f"[warning] Could not save the library index: {error}")
-    summary.conflicts = sum(bool(row["conflict"]) for row in summary.items)
+            valid, sha, metadata = inspect(path)
+            prefix, year, month, _, ambiguous = _identity_for_library_file(path, hint_prefix)
+            duplicate_of = hash_owner.get(sha) if sha else None
+            if sha and not duplicate_of:
+                hash_owner[sha] = str(path)
+            special = any(parent.name.casefold() == "special issues" for parent in path.parents)
+            summary.inventory.append({
+                "source": str(path), "destination": str(path), "prefix": prefix,
+                "year": year, "month": month, "special": special,
+                "status": "corrupt" if not valid else ("special" if special else ("ambiguous" if ambiguous else "present")),
+                "metadata": metadata, "detail": "" if valid else "PDF is unreadable.",
+                "duplicate_of": duplicate_of, "sha256": sha, "conflict": False,
+            })
+        summary.duplicates = max(summary.duplicates, sum(bool(r["duplicate_of"]) for r in summary.inventory))
     if status_fn:
         status_fn("Checking issue coverage")
     log("[stage] Checking issue coverage.")
+    if catalog_prefix and summary.scan_complete:
+        try:
+            archive_coverage.refresh(app, db, catalog_prefix, cookies_path, summary, log, status_fn,
+                                     cancel_event, pause_event)
+        except Exception as error:
+            summary.scan_complete = False
+            log(f"[error] Catalog comparison incomplete. Previous catalog retained. {error}")
+    archive_coverage.build(app, db, summary, destination, start_year, end_year, hint_prefix,
+                           catalog_prefix, gap_change, log)
+    if summary.scan_complete:
+        if mode == "scan":
+            archive_history.record_scan(db, destination, summary)
+        try:
+            # Keep entries outside this tree, prune files removed from this tree.
+            root = destination.resolve()
+            cached_index = {k: v for k, v in cached_index.items()
+                            if k not in index_updates and not Path(k).is_relative_to(root)}
+            cached_index.update(index_updates)
+            atomic_json(index_path, {"version": 1, "files": cached_index})
+        except OSError as error:
+            log(f"[warning] Could not save the library index: {error}")
+    summary.conflicts = sum(bool(row["conflict"]) for row in summary.items)
     return summary

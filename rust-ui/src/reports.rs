@@ -48,7 +48,7 @@ pub fn compact(summary: &Value) -> Value {
         for (key, value) in map {
             if !matches!(
                 key.as_str(),
-                "items" | "inventory" | "coverage" | "report" | "refreshed"
+                "items" | "inventory" | "coverage" | "report" | "refreshed" | "changes"
             ) {
                 result[key] = value.clone();
             }
@@ -95,6 +95,51 @@ pub fn read(dir: &Path, id: &str) -> Result<Value, String> {
     serde_json::from_reader(reader).map_err(|_| "Cannot read this report.".into())
 }
 
+/// UTF-8 BOM and CRLF keep titles legible when opening the inventory in Excel.
+pub fn inventory_csv(report: &Value) -> Result<Vec<u8>, String> {
+    let summary = &report["summary"];
+    let rows = summary["refreshed"]["inventory"]
+        .as_array()
+        .or_else(|| summary["inventory"].as_array())
+        .ok_or("Choose a completed library report.")?;
+    let mut output = String::from(
+        "\u{feff}Publication,Year,Month,Status,File,Title,Author,Creation date,SHA-256,Identical to,Details\r\n",
+    );
+    for item in rows {
+        let metadata = &item["metadata"];
+        let fields = [
+            &item["prefix"],
+            &item["year"],
+            &item["month"],
+            &item["status"],
+            &item["source"],
+            &metadata["/Title"],
+            &metadata["/Author"],
+            &metadata["/CreationDate"],
+            &item["sha256"],
+            &item["duplicate_of"],
+            &item["detail"],
+        ];
+        for (i, field) in fields.iter().enumerate() {
+            if i > 0 {
+                output.push(',');
+            }
+            let value = field.as_str().unwrap_or_default();
+            output.push('"');
+            // PDF metadata is untrusted spreadsheet input.
+            if value.trim_start().starts_with(['=', '+', '-', '@'])
+                || value.starts_with(['\t', '\r', '\n'])
+            {
+                output.push('\'');
+            }
+            output.push_str(&value.replace('"', "\"\""));
+            output.push('"');
+        }
+        output.push_str("\r\n");
+    }
+    Ok(output.into_bytes())
+}
+
 pub fn save(
     dir: &Path,
     header: &Header,
@@ -135,9 +180,10 @@ pub fn save(
 
 pub fn changed_roots(kind: JobKind, options: &Value, folder: &str) -> Vec<String> {
     if options["catalog_only"] == true
+        || options["library_scan"] == true
         || kind == JobKind::Account
         || (kind == JobKind::Organize
-            && matches!(options["mode"].as_str(), Some("scan" | "preview")))
+            && matches!(options["mode"].as_str(), Some("scan" | "preview" | "audit")))
     {
         return vec![];
     }

@@ -1,4 +1,47 @@
 use serde_json::json;
+
+#[test]
+fn csv_export_quotes_titles_and_keeps_formulas_inert() {
+    use trains_com_downloader::reports::inventory_csv;
+    let report = json!({"summary":{"refreshed":{"inventory":[{"prefix":"MRR","source":"a,b.pdf","metadata":{"/Title":"=1+1","/Author":"A \"quoted\" name"}}]}}});
+    let csv = String::from_utf8(inventory_csv(&report).unwrap()).unwrap();
+    assert!(csv.contains("\"a,b.pdf\",\"'=1+1\",\"A \"\"quoted\"\" name\""));
+    assert!(inventory_csv(&json!({})).is_err());
+}
+
+#[test]
+fn metadata_writes_require_an_active_preview_and_gap_changes_are_scoped() {
+    use trains_com_downloader::{requests::configured_request, settings::Settings};
+    let settings = Settings {
+        library_dir: "collection".into(),
+        ..Settings::default()
+    };
+    let start = |summary: &serde_json::Value, options| {
+        configured_request(
+            JobKind::Organize,
+            &settings,
+            Some((summary, JobOutcome::Success)),
+            "id".into(),
+            options,
+            true,
+        )
+    };
+    let audit = json!({"mode":"audit","scanned_at":"today","scan_complete":true});
+    let apply = json!({"mode":"repair","metadata_preview":"today","metadata_selection":[0]});
+    assert!(start(&audit, apply.clone()).is_ok());
+    assert!(
+        start(
+            &json!({"mode":"audit","scanned_at":"yesterday","scan_complete":true}),
+            apply
+        )
+        .is_err()
+    );
+    let summary =
+        json!({"scan_complete":true,"coverage":[{"prefix":"TRN","year":"2024","missing":["May"]}]});
+    let change = |month| json!({"mode":"scan","gap_change":{"prefix":"TRN","year":"2024","month":month,"reason":"intentional"}});
+    assert!(start(&summary, change("May")).is_ok());
+    assert!(start(&summary, change("June")).is_err());
+}
 use trains_com_downloader::{
     app::{TrainsApp, UnavailableWorker},
     model::JobOutcome,

@@ -31,6 +31,13 @@ Both ends ship together. Account takes `action` (check, sign_in or refresh) and 
 
 Pause and resume use the same envelope as cancel with command set to pause or resume. Operations cooperate at safe boundaries. Stop releases paused work for cancellation.
 
+Version 2.2 adds these options under existing job kinds.
+
+- A `track-plans` job with `library_scan: true` scans only local files. Its summary uses `mode: "plan-library"`. Items may include scale, dimensions, a JPEG thumbnail and the path of an identical plan.
+- A Library `organize` request with `mode: "scan"` can include a supported `catalog_prefix`. The controller supplies the saved cookie path for the comparison. A `gap_change` contains a prefix, a four-digit year string, a full month name and a reason of `intentional`, `unavailable`, `retry` or `reset`. The controller validates the issue against the last complete scan. Coverage separates conflicting dates, damaged files, combined issues and excluded gaps. Complete Library scans return `health_history` and `changes`.
+- Library metadata jobs use `organize` with `mode` set to `audit`, `repair` or `restore`. Write jobs require the matching `metadata_preview` timestamp and a nonempty `metadata_selection` array of zero-based row indexes. The worker reads paths and proposed values from its saved preview and verifies the file before publishing.
+- The desktop scheduler launches a standard hidden `magazines` job with `recent_only` and `new_only` enabled. A failed hidden login sets `auth_required` in the summary.
+
 ### Cancel
 
 ```json

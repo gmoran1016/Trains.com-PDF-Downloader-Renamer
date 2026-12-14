@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopInvoke, errorMessage } from "../desktop";
 import type { Item, OrganizerSummary, Report, Run, Start } from "../types";
 import { Button, CheckField, Modal, Section } from "./controls";
+import { IssueCalendar } from "./LibraryHealth";
+import { PlanResults } from "./PlanLibrary";
 
 export function useReport(id?: string | null) {
   const [value, set] = useState<Report | null>(null);
@@ -221,6 +223,7 @@ function FileList({
 }
 
 export function Coverage({
+  library,
   summary: s,
   id,
   canRepair,
@@ -228,6 +231,7 @@ export function Coverage({
   start,
 }: {
   summary: OrganizerSummary;
+  library?: boolean;
   id?: string;
   canRepair: boolean;
   busy: boolean;
@@ -287,6 +291,14 @@ export function Coverage({
                     (n, r) => n + r.missing.length,
                     0,
                   );
+                  const held = years.reduce(
+                    (n, r) =>
+                      n +
+                      (r.review?.length || 0) +
+                      (r.unavailable?.length || 0) +
+                      (r.intentional?.length || 0),
+                    0,
+                  );
                   const known =
                     years.length > 0 &&
                     years.every((r) => !r.schedule.startsWith("unknown"));
@@ -305,8 +317,10 @@ export function Coverage({
                         }
                       </td>
                       <td>
-                        {known && present + missing
-                          ? Math.round((1000 * present) / (present + missing)) /
+                        {known && present + missing + held
+                          ? Math.round(
+                              (1000 * present) / (present + missing + held),
+                            ) /
                               10 +
                             "%"
                           : "—"}
@@ -318,10 +332,20 @@ export function Coverage({
             </table>
           </div>
           <p className="field-note">
-            Owned counts distinct dated issues in the scanned years. Coverage
-            depends on the publication schedule. Specials and duplicate copies
-            are listed separately in the inventory.
+            Owned counts distinct dated issues. Missing counts gaps available
+            for follow-up. Coverage includes excluded and conflicting dates in
+            the total.
           </p>
+          {rows.length > 0 && (
+            <IssueCalendar
+              summary={s}
+              id={id}
+              library={library}
+              canRepair={canRepair}
+              busy={busy}
+              start={start}
+            />
+          )}
           {titles.map((p) => (
             <details key={p} className="report-details">
               <summary>{p} by year</summary>
@@ -472,7 +496,15 @@ export function Coverage({
   );
 }
 
-export function ReportActions({ id, folder }: { id: string; folder?: string }) {
+export function ReportActions({
+  id,
+  folder,
+  inventory,
+}: {
+  id: string;
+  folder?: string;
+  inventory?: boolean;
+}) {
   const [message, set] = useState("");
   return (
     <div className="report-tools">
@@ -496,6 +528,20 @@ export function ReportActions({ id, folder }: { id: string; folder?: string }) {
       >
         Export report
       </Button>
+      {inventory && (
+        <Button
+          onClick={() =>
+            void desktopInvoke<string | null>("export_report", {
+              id,
+              csv: true,
+            })
+              .then((path) => set(path ? "Saved " + path : ""))
+              .catch((e) => set(errorMessage(e)))
+          }
+        >
+          Export inventory CSV
+        </Button>
+      )}
       {message && <span role="status">{message}</span>}
     </div>
   );
@@ -531,7 +577,7 @@ export function RunDetails({
         {new Date(h.at).toLocaleString()} · {h.kind} · {h.outcome}
       </p>
       {h.folder && <p className="field-note">{h.folder}</p>}
-      {s?.counts && (
+      {s?.counts && Object.keys(s.counts).length > 0 && (
         <dl className="summary-counts">
           {Object.entries(s.counts).map(([name, n]) => (
             <div key={name}>
@@ -544,7 +590,7 @@ export function RunDetails({
       {s?.verified !== undefined && (
         <p>{s.verified ? "Session verified." : "Sign-in is required."}</p>
       )}
-      {s?.incomplete && (
+      {s?.incomplete && s.mode !== "plan-library" && (
         <p className="inline-warning">
           Discovery was incomplete. These results cover only the items found.
         </p>
@@ -552,7 +598,13 @@ export function RunDetails({
       {s?.last_complete_scan && (
         <p>Last complete scan · {s.last_complete_scan}</p>
       )}
-      <ReportActions id={h.id} folder={h.folder} />
+      <ReportActions
+        id={h.id}
+        folder={h.folder}
+        inventory={
+          !!(s?.refreshed?.inventory || (s?.mode === "scan" && s?.inventory))
+        }
+      />
       {error && <p role="alert">{error}</p>}
       {download && (
         <div className="report-tools">
@@ -582,13 +634,17 @@ export function RunDetails({
           {() => s.report?.map((line, i) => <p key={i}>{line}</p>)}
         </Expand>
       )}
-      {s?.items && (
-        <FileList
-          items={s.items}
-          id={h.id}
-          select={h.catalog ? select : undefined}
-          selected={urls}
-        />
+      {s?.mode === "plan-library" ? (
+        <PlanResults key={h.id} report={r} />
+      ) : (
+        s?.items && (
+          <FileList
+            items={s.items}
+            id={h.id}
+            select={h.catalog ? select : undefined}
+            selected={urls}
+          />
+        )
       )}
       {r.logs?.length > 0 && (
         <Expand label={"Activity for this run (" + r.logs.length + ")"}>

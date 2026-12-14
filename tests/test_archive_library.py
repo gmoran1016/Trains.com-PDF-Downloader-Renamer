@@ -173,3 +173,130 @@ def test_preview_preserves_title_when_applying_metadata(tmp_path):
     preview = app.organize_pdfs(tmp_path, tmp_path, mode="preview")
     result = app.organize_pdfs(tmp_path, tmp_path)
     assert result.items[0]["metadata"]["/Title"] == preview.items[0]["metadata"]["/Title"]
+
+
+def test_copy_reuses_stamped_destination_only_while_unchanged(tmp_path):
+    source, library = tmp_path / "incoming", tmp_path / "library"
+    pdf(source / "MRR-January-2024.pdf")
+    first = app.organize_pdfs(source, library, mode="copy")
+    dest = Path(first.items[0]["destination"])
+    assert first.metadata_stamped == 1
+    for mode in ("preview", "copy"):
+        again = app.organize_pdfs(source, library, mode=mode, preview_copy=True)
+        assert again.items[0]["status"] == "already_present"
+    pdf(dest, Title="My replacement")
+    changed = app.organize_pdfs(source, library, mode="copy")
+    assert changed.copied == changed.conflicts == 1
+    assert app.organize_pdfs(source, library, mode="copy").copied == 0
+    assert len(list(library.rglob("*.pdf"))) == 2
+    assert pypdf.PdfReader(dest).metadata.title == "My replacement"
+
+
+def test_health_persists_across_roots_and_skips_partial_scans(tmp_path):
+    a, b = tmp_path / "one", tmp_path / "two"
+    def scan(root, **kw):
+        return app.organize_pdfs(root, root, mode="scan", **kw)
+    jan = pdf(a / "MRR-January-2024.pdf", Title="Jan")
+    feb = pdf(a / "MRR-February-2024.pdf", Title="Feb")
+    mar = pdf(a / "MRR-March-2024.pdf", Title="Mar")
+    pdf(b / "TRN-May-2020.pdf")
+    scan(a)
+    scan(b)
+    assert scan(a).cached == 3
+    jan.unlink()
+    feb.write_bytes(b"broken")
+    pdf(mar, Title="New version")
+    pdf(a / "MRR-April-2024.pdf", Title="Apr")
+    stop = threading.Event()
+    stop.set()
+    assert not scan(a, cancel_event=stop).scan_complete
+    result = scan(a)
+    assert sorted(row["status"] for row in result.changes) == ["added", "changed", "deleted", "newly corrupt"]
+    assert len(result.health_history) == 3
+    assert scan(a).changes == []
+
+
+def test_identical_content_across_dates_requires_review(tmp_path):
+    jan = pdf(tmp_path / "MRR-January-2024.pdf")
+    (tmp_path / "MRR-February-2024.pdf").write_bytes(jan.read_bytes())
+    result = app.organize_pdfs(tmp_path, tmp_path, mode="scan")
+    assert result.coverage[0]["review"] == ["January", "February"]
+    assert result.coverage[0]["present"] == []
+    assert result.coverage[0]["missing"] == app.ALL_MONTHS[2:]
+    assert all(row["status"] == "date conflict" for row in result.inventory)
+
+
+def test_catalog_combined_editions_survive_a_partial_refresh(tmp_path, monkeypatch):
+    class Catalog:
+        partial = False
+
+        def __init__(self, *args, **kwargs):
+            assert kwargs["headless"]
+
+        def collect_all_issue_links(self, url, **kw):
+            if self.partial:
+                raise app.ArchiveScanError("unreachable")
+            return [url + name + "-2024/" for name in ["january-february", "march-april", "june"]]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(app, "MagazineDownloader", Catalog)
+    root = tmp_path / "CTT"
+    pdf(root / "CTT-January-2024.pdf")
+    def scan(**kw):
+        return app.organize_pdfs(root, root, mode="scan", **kw)
+    result = scan(catalog_prefix="CTT")
+    assert result.scan_complete
+    row = result.coverage[0]
+    assert row["schedule"] == "catalog" and row["present"] == ["February"]
+    assert row["combined"]["February"] == ["January","February"]
+    assert row["missing"] == ["April", "June"]
+    Catalog.partial = True
+    assert not scan(catalog_prefix="CTT").scan_complete
+    restored = scan()
+    assert restored.coverage == result.coverage
+    assert restored.catalog_dates == result.catalog_dates
+    assert len(restored.health_history) == 2
+    # Explicitly cataloged publications remain visible for an empty library.
+    (root / "CTT-January-2024.pdf").unlink()
+    assert scan().coverage[0]["missing"] == ["February", "April", "June"]
+    other = tmp_path / "second"
+    pdf(other/"CTT-January-2024.pdf")
+    assert app.organize_pdfs(other, other, mode="scan").coverage[0]["schedule"] == "unknown"
+
+
+def test_local_paired_issues_count_once(tmp_path):
+    pdf(tmp_path / "CTT-February-2022.pdf")
+    coverage = app.organize_pdfs(tmp_path, tmp_path, mode="scan").coverage[0]
+    assert coverage["combined"]["January"] == ["January", "February"]
+    assert len(coverage["present"]) == 1 and len(coverage["missing"]) == 5
+
+
+def test_manual_exclusions_are_per_library_and_unavailable_is_reversible(tmp_path, monkeypatch):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        pdf(folder / "MRR-March-2024.pdf")
+    monkeypatch.setattr(app, "load_progress", lambda: dict(
+        unavailable_scoped=[app.progress_key(JAN, str(a/"MRR"), False)]))
+    def scan(path=a, reason=None, month="February"):
+        change = dict(prefix="MRR", year="2024", month=month, reason=reason) if reason else None
+        return app.organize_pdfs(path, path, mode="scan", gap_change=change).coverage[0]
+    assert scan(reason="intentional")["missing"] == app.ALL_MONTHS[3:]
+    assert scan()["intentional"] == ["February"]
+    assert scan()["unavailable"] == ["January"]
+    assert scan(b)["missing"][:2] == ["January", "February"]
+    assert scan(reason="retry", month="January")["missing"][0] == "January"
+    assert scan(reason="unavailable")["unavailable"] == ["February"]
+    assert scan(reason="retry")["missing"][:2] == ["January", "February"]
+
+
+def test_damaged_and_regular_copies_are_counted_once(tmp_path):
+    (tmp_path/"TRN-January-2024.pdf").write_bytes(b"broken")
+    first = app.organize_pdfs(tmp_path, tmp_path, mode="scan")
+    assert first.coverage[0]["damaged"] == ["January"]
+    assert "January" in first.coverage[0]["missing"]
+    pdf(tmp_path/"TRN-January-2024-1.pdf")
+    fixed = app.organize_pdfs(tmp_path, tmp_path, mode="scan")
+    assert fixed.coverage[0]["damaged"] == []
+    assert fixed.coverage[0]["present"] == ["January"]

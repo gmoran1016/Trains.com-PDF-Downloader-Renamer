@@ -36,6 +36,8 @@ download_progress.json
 special_issues.json
 track_plans.json
 library-index.json
+/archive-history.sqlite3*
+/metadata-backups.sqlite3*
 organize-journal.jsonl
 .state.lock
 /runs/

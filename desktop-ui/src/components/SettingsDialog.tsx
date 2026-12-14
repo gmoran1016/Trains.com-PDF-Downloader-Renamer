@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { CheckField, Button, Modal } from "./controls";
 import { desktopInvoke, errorMessage } from "../desktop";
-import type { Settings } from "../types";
+import type { Settings, Snapshot } from "../types";
 import type { UpdateCheckStatus } from "../updater";
 export function SettingsDialog({
+  schedule,
+  launchAtLogin,
   verified,
   dataDir,
   onAccount,
@@ -20,6 +22,8 @@ export function SettingsDialog({
   updateError,
   checkForUpdates,
 }: {
+  schedule?: Snapshot["schedule"];
+  launchAtLogin?: boolean | null;
   verified?: boolean | null;
   dataDir?: string;
   onAccount: (action: string) => void;
@@ -29,7 +33,7 @@ export function SettingsDialog({
   settings: Settings;
   cookieExists: boolean;
   busy: boolean;
-  save: (changes: Partial<Settings>) => Promise<void>;
+  save: (changes: Partial<Settings>, launchAtLogin?: boolean) => Promise<void>;
   currentVersion: string;
   updateStatus: UpdateCheckStatus;
   updateVersion: string | null;
@@ -37,6 +41,7 @@ export function SettingsDialog({
   checkForUpdates: () => void;
 }) {
   const [draft, setDraft] = useState(settings);
+  const [login, setLogin] = useState(launchAtLogin);
   const [error, setError] = useState("");
   const [forget, setForget] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -44,18 +49,23 @@ export function SettingsDialog({
     if (open) {
       setForget(false);
       setDraft(settings);
+      setLogin(launchAtLogin);
       setError("");
     }
   }, [open]); // Snapshot updates never overwrite an in-progress edit.
   const submit = async () => {
     setSaving(true);
     try {
-      await save({
-        cookies_path: draft.cookies_path,
-        headless: draft.headless,
-        org_headless: draft.org_headless,
-        dark_mode: draft.dark_mode,
-      });
+      await save(
+        {
+          cookies_path: draft.cookies_path,
+          headless: draft.headless,
+          org_headless: draft.org_headless,
+          dark_mode: draft.dark_mode,
+          sync_frequency: draft.sync_frequency ?? "off",
+        },
+        login !== launchAtLogin && login != null ? login : undefined,
+      );
       setOpen(false);
     } catch (error) {
       setError(errorMessage(error));
@@ -79,7 +89,7 @@ export function SettingsDialog({
       open={open}
       onOpenChange={setOpen}
       title="Account & appearance"
-      description="Shared access settings for your magazine and track-plan downloads."
+      description="Manage your session, automatic magazine downloads and app preferences."
       footer={
         <>
           <Button onClick={() => setOpen(false)}>Cancel</Button>
@@ -186,6 +196,70 @@ export function SettingsDialog({
           </p>
         </div>
       </details>
+      <div className="settings-group">
+        <h3>Automatic magazine downloads</h3>
+        <div className="field">
+          <label htmlFor="sync-frequency">Check for new issues</label>
+          <select
+            id="sync-frequency"
+            aria-describedby="sync-description"
+            value={draft.sync_frequency ?? "off"}
+            disabled={busy || saving}
+            onChange={(event) =>
+              setDraft({
+                ...draft,
+                sync_frequency: event.target
+                  .value as Settings["sync_frequency"],
+              })
+            }
+          >
+            <option value="off">Off</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+          </select>
+        </div>
+        <p className="field-note" id="sync-description">
+          Check the 12 latest dated issues per selected publication
+          {settings.include_specials
+            ? ", including dated specials."
+            : ", excluding specials."}{" "}
+          With Chrome hidden, download and organize missing issues in your
+          Magazines folder. You’ll get a notification when the check finishes or
+          you need to sign in.
+        </p>
+        {draft.sync_frequency && draft.sync_frequency !== "off" && (
+          <>
+            <p className="field-note">
+              {settings.selected_magazines.length
+                ? settings.selected_magazines.join(", ")
+                : "Choose at least one publication in Magazines."}
+              <br />
+              {settings.base_dir || "Choose a folder in Magazines."}
+            </p>
+            <p className="field-note" role="status">
+              {schedule && draft.sync_frequency === settings.sync_frequency
+                ? schedule.running
+                  ? "Checking for new issues…"
+                  : [
+                      schedule.message,
+                      `Next check on ${new Date(schedule.next_at).toLocaleString()}.`,
+                    ]
+                      .filter(Boolean)
+                      .join(" ")
+                : `The first check runs in one ${draft.sync_frequency === "weekly" ? "week" : "month"}.`}{" "}
+              Keep the app running or reopen it to catch up.
+            </p>
+          </>
+        )}
+        {login != null && (
+          <CheckField
+            label="Start minimized when I sign in to Windows"
+            checked={login}
+            disabled={busy || saving}
+            onChange={setLogin}
+          />
+        )}
+      </div>
       <div className="settings-group">
         <h3>Browser visibility</h3>
         <CheckField
