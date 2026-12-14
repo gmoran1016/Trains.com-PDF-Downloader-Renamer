@@ -196,8 +196,8 @@ impl WorkerLauncher for CommandWorkerLauncher {
             cancel: CancelControl::Process(Some(writer_tx)),
             cancel_requested: false,
             exit_status: None,
-            completed_seen: false,
-            failure_emitted: false,
+            pending_completion: None,
+            completion_emitted: false,
             stdout_closed: false,
         })
     }
@@ -318,15 +318,15 @@ pub struct WorkerHandle {
     cancel: CancelControl,
     cancel_requested: bool,
     exit_status: Option<ExitStatus>,
-    completed_seen: bool,
-    failure_emitted: bool,
+    pending_completion: Option<(JobOutcome, Option<Value>)>,
+    completion_emitted: bool,
     stdout_closed: bool,
 }
 
 impl WorkerHandle {
     /// Whether a terminal event has been observed and the process is safe to release.
     pub fn is_finished(&self) -> bool {
-        self.completed_seen
+        self.completion_emitted
             && self.stdout_closed
             && (self.child.is_none() || self.exit_status.is_some())
     }
@@ -335,15 +335,13 @@ impl WorkerHandle {
         let mut events = Vec::new();
         loop {
             match self.output_rx.try_recv() {
-                Ok(ReaderMessage::Event(event)) => {
-                    if matches!(event, WorkerEvent::Completed { .. }) {
-                        self.completed_seen = true;
-                        // The Python control reader may still be waiting for stdin.
-                        // End the command stream before waiting for process shutdown.
-                        self.close_cancel_sender();
-                    }
-                    events.push(event);
+                Ok(ReaderMessage::Event(_)) if self.completion_emitted => continue,
+                Ok(ReaderMessage::Event(WorkerEvent::Completed { outcome, summary })) => {
+                    self.pending_completion = Some((outcome, summary));
+                    // Let the Python control reader finish before waiting for exit.
+                    self.close_cancel_sender();
                 }
+                Ok(ReaderMessage::Event(event)) => events.push(event),
                 Ok(ReaderMessage::ProtocolFailure) => {
                     self.stdout_closed = true;
                     self.fail(
@@ -360,7 +358,7 @@ impl WorkerHandle {
                 }
                 Ok(ReaderMessage::StdoutClosed) => {
                     self.stdout_closed = true;
-                    if !self.completed_seen {
+                    if self.pending_completion.is_none() {
                         self.fail(
                             &mut events,
                             "The worker stopped before reporting completion.",
@@ -369,7 +367,8 @@ impl WorkerHandle {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if !self.completed_seen && !self.stdout_closed {
+                    if !self.stdout_closed {
+                        self.stdout_closed = true;
                         self.fail(
                             &mut events,
                             "The worker stopped before reporting completion.",
@@ -379,8 +378,15 @@ impl WorkerHandle {
                 }
             }
         }
-        if self.exit_status.is_some_and(|status| !status.success()) {
-            self.fail(&mut events, "The Python worker exited with an error.");
+        // The child can exit before its reader delivers buffered output, or the
+        // reader can finish first. Resolve the outcome once both have finished.
+        if self.stdout_closed && (self.child.is_none() || self.exit_status.is_some()) {
+            if self.exit_status.is_some_and(|status| !status.success()) {
+                self.fail(&mut events, "The Python worker exited with an error.");
+            } else if let Some((outcome, summary)) = self.pending_completion.take() {
+                self.completion_emitted = true;
+                events.push(WorkerEvent::Completed { outcome, summary });
+            }
         }
         events
     }
@@ -454,17 +460,19 @@ impl WorkerHandle {
     }
 
     fn fail(&mut self, events: &mut Vec<WorkerEvent>, message: &str) {
-        if self.failure_emitted {
+        if self.completion_emitted {
             return;
         }
-        self.failure_emitted = true;
-        self.completed_seen = true;
+        self.completion_emitted = true;
         events.push(WorkerEvent::Error {
             message: message.to_owned(),
         });
         events.push(WorkerEvent::Completed {
             outcome: JobOutcome::Failed,
-            summary: None,
+            summary: self
+                .pending_completion
+                .take()
+                .and_then(|(_, summary)| summary),
         });
         if let Some(child) = self.child.as_mut()
             && child.try_wait().ok().flatten().is_none()
@@ -990,8 +998,8 @@ impl FakeWorkerLauncher {
             cancel: CancelControl::Fake(Some(cancel_tx)),
             cancel_requested: false,
             exit_status: None,
-            completed_seen: false,
-            failure_emitted: false,
+            pending_completion: None,
+            completion_emitted: false,
             stdout_closed: false,
         })
     }
@@ -1020,7 +1028,7 @@ mod tests {
         CancelControl, ReaderMessage, WorkerEvent, WorkerEventSender, WorkerHandle, WorkerNotifier,
         decode_event,
     };
-    use crate::model::MagazineProgress;
+    use crate::model::{JobOutcome, MagazineProgress};
     use std::{
         collections::BTreeMap,
         sync::{
@@ -1056,10 +1064,9 @@ mod tests {
         assert_eq!(callback_count.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn completed_worker_is_not_finished_until_stdout_closes() {
-        let (_sender, output_rx) = std::sync::mpsc::channel();
-        let mut handle = WorkerHandle {
+    fn test_handle() -> (mpsc::Sender<ReaderMessage>, WorkerHandle) {
+        let (sender, output_rx) = mpsc::channel();
+        let handle = WorkerHandle {
             child: None,
             _bundle_guard: None,
             job_id: "stdout-close-check".to_owned(),
@@ -1067,15 +1074,65 @@ mod tests {
             cancel: CancelControl::Process(None),
             cancel_requested: false,
             exit_status: None,
-            completed_seen: true,
-            failure_emitted: false,
+            pending_completion: None,
+            completion_emitted: false,
             stdout_closed: false,
         };
+        (sender, handle)
+    }
 
+    #[test]
+    fn completed_worker_is_not_finished_until_stdout_closes() {
+        let (sender, mut handle) = test_handle();
+        sender
+            .send(ReaderMessage::Event(WorkerEvent::Completed {
+                outcome: JobOutcome::Success,
+                summary: None,
+            }))
+            .unwrap();
+        assert!(handle.try_recv().is_empty());
         assert!(!handle.is_finished());
-
-        handle.stdout_closed = true;
+        sender.send(ReaderMessage::StdoutClosed).unwrap();
+        assert_eq!(
+            handle.try_recv(),
+            [WorkerEvent::Completed {
+                outcome: JobOutcome::Success,
+                summary: None,
+            }]
+        );
         assert!(handle.is_finished());
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn failed_exit_before_reader_delivery_keeps_the_summary_and_never_reports_success() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let (sender, mut handle) = test_handle();
+        // Simulate the OS reporting exit while the stdout reader is still scheduled.
+        handle.exit_status = Some(std::process::ExitStatus::from_raw(7 << 8));
+        let mut events = handle.try_recv();
+        let summary = Some(serde_json::json!({"scanned": 42}));
+        sender
+            .send(ReaderMessage::Event(WorkerEvent::Completed {
+                outcome: JobOutcome::Success,
+                summary: summary.clone(),
+            }))
+            .unwrap();
+        sender.send(ReaderMessage::StdoutClosed).unwrap();
+        events.extend(handle.try_recv());
+        assert!(
+            matches!(events.as_slice(), [
+            WorkerEvent::Error { .. },
+            WorkerEvent::Completed { outcome: JobOutcome::Failed, summary: result },
+        ] if *result == summary),
+            "{events:?}"
+        );
+        assert!(handle.is_finished());
+        assert!(handle.try_recv().is_empty());
     }
 
     #[test]

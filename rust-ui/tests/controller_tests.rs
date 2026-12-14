@@ -259,11 +259,12 @@ mod lifecycle {
         );
         app.start_job(JobKind::Magazines).unwrap();
         release.send(()).unwrap();
-        wait(&mut app, |app| {
-            app.job_state().outcome == JobOutcome::Success
-        });
+        wait(&mut app, |_| root.path().join("stdin-closed").exists());
+        assert_eq!(app.job_state().outcome, JobOutcome::Running);
         assert!(!app.can_start_job());
         assert!(app.start_job(JobKind::TrackPlans).is_err());
+        std::fs::write(root.path().join("allow-exit"), []).unwrap();
         wait(&mut app, TrainsApp::can_start_job);
+        assert_eq!(app.job_state().outcome, JobOutcome::Success);
     }
 }

@@ -51,8 +51,17 @@ fn main() {
             std::process::exit(7);
         }
         "completed-delayed-close" => {
+            emit(&job_id, "started", json!({}));
             emit(&job_id, "completed", json!({"outcome":"success"}));
-            thread::sleep(Duration::from_millis(300));
+            // EOF confirms the controller has consumed the completion record.
+            assert!(lines.next().is_none());
+            let root = std::path::PathBuf::from(std::env::var_os("TRAINS_DATA_DIR").unwrap());
+            std::fs::write(root.join("stdin-closed"), []).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !root.join("allow-exit").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         "completed-trailing-invalid" => {
             emit(&job_id, "completed", json!({"outcome": "success"}));
